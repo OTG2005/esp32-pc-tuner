@@ -10,6 +10,8 @@ void disconnect();
 bool startSetup(const char *ssid, bool stationConfigured);
 bool stopSetup();
 bool connected();
+// True once the radio runs (router or setup hotspot); ESP-NOW needs this.
+bool driverStarted();
 uint8_t setupClients();
 int lastDisconnectReason();
 int signalStrength();

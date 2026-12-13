@@ -49,14 +49,16 @@ The old `N`, `F`, `U`, `D`, `W`, `R`, `G`, `B`, `C`, `J`, `K`, `A`, `1`, `2`,
 | `effect spectrum` | Select a named effect from the table below. |
 | `sensitivity low` / `balanced` / `normal` / `high` / `maximum` | Set 0.65 / 0.90 / 1.00 / 1.20 / 1.60. |
 | `sensitivity 1.25` | Set a decimal multiplier from 0.1 to 3.0. |
-| `source bluetooth` | The sole lighting input is decoded Bluetooth PCM. |
-| `calibrate audio` | Reset adaptive Bluetooth gain/envelope estimates. |
+| `source auto` / `source automatic` | Default. Music effects follow Bluetooth music while it plays, otherwise the LED board's INMP441 microphone. |
+| `source bluetooth` | Music effects follow only the Bluetooth music on the speakers; dark when it stops. |
+| `source microphone` / `source mic` | Music effects follow room sound picked up by the LED board's microphone. |
+| `calibrate audio` | Reset adaptive gain, envelope and microphone noise-floor estimates on both boards. |
 | `volume up` / `volume down` | Adjust speaker/AVRCP volume by 5; clamp to 0–127. |
 | `volume low` / `normal` / `high` / `maximum` | Set 25 / 55 / 90 / 127. |
 | `volume 55` | Set any integer 0–127, independently of LED brightness. |
 | `mute on` / `mute off` / `mute toggle` | Mute/unmute while preserving the requested volume. |
-| `downmix mono` | Mix both stereo channels for one MAX98357A speaker. |
-| `downmix stereo` | Keep stereo I2S slots; a single amplifier is still mono hardware. |
+| `downmix stereo` | Default. True stereo: the left amplifier plays the left channel and the right amplifier the right channel. |
+| `downmix mono` | Both speakers play (L+R)/2, e.g. with one speaker connected or for party use. |
 | `audio play` | Queue AVRCP play for the connected music source. |
 | `audio pause` | Queue AVRCP pause. |
 | `audio stop` | Queue AVRCP stop, if supported by the source application. |
@@ -151,10 +153,10 @@ brightness 192
 effect rainbow
 color #FFFFFF
 sensitivity 1.00
-source bluetooth
+source auto
 volume 55
 mute off
-downmix mono
+downmix stereo
 ```
 
 The shared `status`, `wifi status`, and `help` queries do not increment the

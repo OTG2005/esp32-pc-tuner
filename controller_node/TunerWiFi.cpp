@@ -199,6 +199,7 @@ bool stopSetup() {
 }
 
 bool connected() { return stationConnected.load(); }
+bool driverStarted() { return initialized && started; }
 uint8_t setupClients() { return apClients.load(); }
 int lastDisconnectReason() { return disconnectReason.load(); }
 

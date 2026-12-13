@@ -41,9 +41,11 @@ const char *const CONTROL_HELP_LINES[] = {
   "azure-blue, or color #RRGGBB.\n",
   "effect static|rainbow|blink|blend|fade-three|fade-seven|sparkle|pulse|wave|spectrum.\n",
   "sensitivity low|balanced|normal|high|maximum|0.1..3.0; "
-  "source bluetooth (the only lighting input); calibrate audio.\n",
+  "source bluetooth|microphone|auto (auto = Bluetooth music, else the LED-board mic); "
+  "calibrate audio.\n",
   "volume up|down|low|normal|high|maximum|0..127; mute on|off|toggle; "
-  "downmix mono|stereo; audio play|pause|stop|next|previous.\n",
+  "downmix stereo|mono (stereo = left/right speakers); "
+  "audio play|pause|stop|next|previous.\n",
   "wifi reconnect; wifi status; settings reset; status; help. "
   "Wi-Fi details: web setup only. No web login; protect Internet access externally. "
   "PC power is not implemented.\n"
@@ -184,7 +186,11 @@ bool parseControlCommand(const char *text, ControlCommand &out, const char *&err
   } else if (equal(verb, "source")) {
     out.kind = CommandKind::Source;
     if (equal(arg, "bluetooth")) out.value = static_cast<int>(LightingSource::Bluetooth);
-    else { error = "Bluetooth is the only lighting source"; return false; }
+    else if (equal(arg, "microphone") || equal(arg, "mic"))
+      out.value = static_cast<int>(LightingSource::Microphone);
+    else if (equal(arg, "auto") || equal(arg, "automatic"))
+      out.value = static_cast<int>(LightingSource::Automatic);
+    else { error = "use bluetooth, microphone or auto"; return false; }
   } else if (equal(verb, "downmix")) {
     out.kind = CommandKind::Downmix;
     if (equal(arg, "mono")) out.value = 1;
@@ -282,9 +288,12 @@ const char *effectName(uint8_t mode) {
 const char *sourceName(LightingSource source) {
   switch (source) {
     case LightingSource::Bluetooth: return "bluetooth";
+    case LightingSource::Microphone: return "microphone";
+    case LightingSource::Automatic: return "auto";
   }
   return "unknown";
 }
+bool isValidLightingSource(uint8_t value) { return value < LIGHTING_SOURCE_COUNT; }
 const char *commandName(CommandKind kind) {
   const char *names[] = {"lights", "brightness", "color", "effect", "sensitivity",
     "source", "volume", "mute", "downmix", "audio", "wifi", "status", "help",

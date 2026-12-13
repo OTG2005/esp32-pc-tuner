@@ -1,10 +1,16 @@
 # Local Arduino/OpenCode files
-sketch_may4a/.theia/
-sketch_may4a/backup/
+controller_node/.theia/
+led_node/.theia/
+controller_node/backup/
+led_node/backup/
 *.bak
 
 # Private configuration, credentials, local executables and test output
+controller_node/LocalConfig.h
+led_node/LocalConfig.h
 sketch_may4a/LocalConfig.h
+# Legacy single-board sketch folder; only private/backup files remain locally.
+sketch_may4a/
 private/
 .local/
 __pycache__/

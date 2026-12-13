@@ -20,20 +20,20 @@
 <h2>Effects</h2><div id="effects">
 <button data-c="effect static">Static</button><button data-c="effect rainbow">Rainbow</button><button data-c="effect blink">Blink</button><button data-c="effect blend">Blend</button><button data-c="effect fade-three">Fade 3</button><button data-c="effect fade-seven">Fade 7</button><button data-c="effect sparkle">Sparkle</button><button data-c="effect pulse">Pulse</button><button data-c="effect wave">Wave</button><button data-c="effect spectrum">Spectrum</button></div>
 <h2>Audio lighting</h2>
-<p>Bluetooth audio only. Music effects go dark when playback stops.</p>
-<button data-c="source bluetooth">Bluetooth input</button>
+<p>Music effects follow Bluetooth music, the LED-board microphone, or Auto (Bluetooth while playing, else the mic).</p>
+<button data-c="source auto">Auto</button><button data-c="source bluetooth">Bluetooth</button><button data-c="source microphone">Microphone</button>
 <input id="sensitivity" aria-label="Sensitivity" type="number" min=".1" max="3" step=".05" value="1"><button onclick="level('sensitivity')">Set sensitivity</button>
 <button data-c="sensitivity low">Low</button><button data-c="sensitivity balanced">Balanced</button><button data-c="sensitivity normal">Normal</button><button data-c="sensitivity high">High</button><button data-c="sensitivity maximum">Maximum</button><button data-c="calibrate audio">Calibrate</button>
 <h2>Speaker</h2>
 <button data-c="audio play">Play</button><button data-c="audio pause">Pause</button><button data-c="audio stop">Stop</button><button data-c="audio previous">Previous</button><button data-c="audio next">Next</button>
 <button data-c="volume down">Quieter</button><button data-c="volume up">Louder</button><input id="volume" aria-label="Volume" type="number" min="0" max="127" value="55"><button onclick="level('volume')">Set volume</button>
 <button data-c="volume low">Low</button><button data-c="volume normal">Normal</button><button data-c="volume high">High</button><button data-c="volume maximum">Maximum</button>
-<button data-c="mute on">Mute</button><button data-c="mute off">Unmute</button><button data-c="mute toggle">Toggle mute</button><button data-c="downmix mono">Mono</button><button data-c="downmix stereo">Stereo slots</button>
+<button data-c="mute on">Mute</button><button data-c="mute off">Unmute</button><button data-c="mute toggle">Toggle mute</button><button data-c="downmix stereo">Stereo (L/R)</button><button data-c="downmix mono">Mono (both)</button>
 <h2>Device</h2>
 <button onclick="fetch('/api/status').then(r=>r.text()).then(show)">Status</button><button data-c="wifi reconnect">Reconnect Wi-Fi</button><button data-c="wifi status">Wi-Fi status</button><button data-c="help">Help</button><button onclick="if(confirm('Reset controls? Wi-Fi is retained.'))run('settings reset')">Reset controls</button>
 <form onsubmit="run(this.command.value);return false"><input name="command" aria-label="Command" placeholder="effect spectrum" maxlength="95" required><button>Send</button></form>
 <pre id="result">Ready. No automatic polling.</pre>
-<p>Bluetooth UART: OTL PC Tuner BLE. Internet access needs an email/VPN gate; do not forward port 80.</p>
+<p>Speakers and Bluetooth are on the main ESP32; the LED board links over ESP-NOW. Bluetooth UART: OTL PC Tuner BLE. Internet access needs an email/VPN gate; do not forward port 80.</p>
 <script>
 function show(t){document.getElementById('result').textContent=t}
 function run(c){fetch('/api/command',{method:'POST',body:c}).then(r=>r.text()).then(show).catch(()=>show('Connection lost; retry.'))}

@@ -2,26 +2,28 @@
 
 The current firmware has **no device web login**. It uses a plain, compact
 control page, an **open provisioning hotspot**, and no automatic status polling.
-The Bluetooth-only change is published for testing on
-`testing/bluetooth-only-lights`, not as an approved `main` release.
+Only **Board 1, the main ESP32 (`controller_node`)**, joins Wi-Fi and hosts the
+page. Board 2, the LED ESP32, talks to Board 1 over ESP-NOW and never needs
+router details. This dual-ESP32 build is under test on `dual-esp32-wifi`; it
+is not an approved `main` release.
 
-## Current verified device
+## Previously verified device (single-board build)
 
 - USB: **COM11**, CP210x bridge, ESP32-D0WD-V3 revision 3.1.
 - Router address found during testing: **http://192.168.100.33/**
 - mDNS: **http://pc-tuner.local/**; use the numeric IP if name resolution fails.
 - This PC is on Ethernet on the same router LAN.
 - The setup hotspot closed after the router connection succeeded.
-- nRF Connect connection and `status` replies were confirmed on the earlier
-  lightweight build. Re-run the acceptance checks for the Bluetooth-only build.
+- These results come from the earlier single-board build. Re-run
+  [TESTING.md](TESTING.md) for the dual-ESP32 build.
 
 The IP may change unless you reserve it in the router's DHCP client settings.
 
 ## First-time or recovery Wi-Fi setup
 
-1. Compile/upload the complete `sketch_may4a` folder, including its `.cpp`/`.h`
-   files. Use the original ESP32 with Bluetooth Classic, 4-MB flash, 240 MHz,
-   **Huge APP**, and PSRAM disabled unless your board actually has it.
+1. Compile/upload the complete `controller_node` folder to the main (38-pin)
+   ESP32, and `led_node` to the LED (30-pin) ESP32. Use original ESP32s,
+   4-MB flash, 240 MHz, **Huge APP**, and PSRAM disabled.
 2. If no saved router connection works, join **`PC-Tuner-Setup-3B89`** on a
    phone. Other boards use their own MAC suffix.
 3. **No hotspot password is needed.** Forget the previously saved secured
@@ -48,16 +50,20 @@ Protect the board, private files, and compiled binaries.
 ## Use the controls
 
 The small page includes all 23 colors, all 10 effects, lights/brightness,
-custom RGB, Bluetooth sensitivity/calibration, volume, mute,
-mono/stereo slots, playback, Wi-Fi status/reconnect, help, and control reset.
+custom RGB, the lighting input (Auto / Bluetooth / Microphone),
+sensitivity/calibration, volume, mute, Stereo (L/R) / Mono (both), playback,
+Wi-Fi status/reconnect, help, and control reset.
 
 - Status is fetched only when requested; there is no continuous polling.
+  It shows the LED board link (MAC, ESP-NOW channel), the active lighting
+  input and the microphone state.
 - Turning lights off does not mute music.
-- Music lighting uses only decoded Bluetooth PCM and goes dark after 300 ms
-  without fresh samples. Microphone capture and fallback are removed.
-- `source bluetooth` is the sole input. `source automatic` and `source microphone`
-  are no longer valid commands.
-- One MAX98357A remains mono hardware; mono downmix combines both channels.
+- `source auto` (default) follows Bluetooth music while it plays and switches to
+  the LED board's INMP441 microphone when it stops. `source bluetooth` and
+  `source microphone` force one input.
+- Two MAX98357A amplifiers give true stereo; `downmix mono` plays L+R on both.
+- If the router goes away, Board 1 reopens the setup hotspot (channel 6), and the
+  LED board follows it automatically.
 - Playback buttons require an A2DP/AVRCP source; the source app may ignore
   unsupported operations.
 - Reset restores controls, not Wi-Fi credentials.

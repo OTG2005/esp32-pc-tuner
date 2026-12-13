@@ -22,8 +22,13 @@ struct DeviceStatus {
   bool playbackAvailable = false;
   bool speakerReady = false;
   bool bluetoothPcmActive = false;
+  // ESP-NOW link to the LED board and its latest telemetry.
+  bool linkReady = false;
+  uint8_t linkChannel = 0;
   bool ledNodeConnected = false;
-  char ledNodeIp[16] = {};
+  char ledNodeMac[18] = {};
+  uint8_t ledActiveAudio = 0; // node_protocol::ActiveAudio
+  uint8_t micStatus = 0;      // node_protocol::MicStatus
   float level = 0;
   float bass = 0;
   float mid = 0;

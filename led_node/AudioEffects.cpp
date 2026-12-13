@@ -176,17 +176,10 @@ void AudioEffectRenderer::renderSpectrum(const DisplayAudioLevels &audio) {
   }
 }
 
-bool AudioEffectRenderer::render(uint8_t mode, uint8_t brightness,
-                                 const DisplayAudioLevels &audio,
-                                 node_protocol::LedFramePayload &outFrame) {
-  outFrame.mode = mode;
-  outFrame.brightness = brightness;
-
+bool AudioEffectRenderer::render(uint8_t mode, const DisplayAudioLevels &audio) {
   if (!audio.active || !node_protocol::isAudioEffectMode(mode)) {
     clearBuffer();
     memset(spectrumHeights_, 0, sizeof(spectrumHeights_));
-    outFrame.frameFlags = node_protocol::FRAME_FLAG_CLEAR;
-    memset(outFrame.rgb, 0, sizeof(outFrame.rgb));
     return false;
   }
 
@@ -205,12 +198,7 @@ bool AudioEffectRenderer::render(uint8_t mode, uint8_t brightness,
       break;
     default:
       clearBuffer();
-      outFrame.frameFlags = node_protocol::FRAME_FLAG_CLEAR;
-      memset(outFrame.rgb, 0, sizeof(outFrame.rgb));
       return false;
   }
-
-  outFrame.frameFlags = node_protocol::FRAME_FLAG_ACTIVE;
-  memcpy(outFrame.rgb, frameRgb_, sizeof(outFrame.rgb));
   return true;
 }

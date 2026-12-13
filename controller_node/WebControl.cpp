@@ -1,6 +1,7 @@
 #include "WebControl.h"
 #include "ControlBridge.h"
 #include "NetworkValidation.h"
+#include "NodeProtocol.h"
 #include "RuntimeResources.h"
 #include "TunerWiFi.h"
 #include "WebPage.h"
@@ -96,12 +97,13 @@ esp_err_t root(httpd_req_t *req) {
 esp_err_t status(httpd_req_t *req) {
   const DeviceStatus state = readDeviceStatus();
   const WifiStatus wifi = readWifiStatus();
-  char output[768];
+  char output[1024];
   snprintf(output, sizeof(output),
       "ESP32 PC Tuner (Controller)\nlights=%s brightness=%u color=#%06lX effect=%s\n"
-      "sensitivity=%.2f source=%s volume=%u mute=%s downmix=%s\n"
+      "sensitivity=%.2f source=%s volume=%u mute=%s output=%s\n"
       "BT audio=%s playback=%s PCM=%s speaker=%s\n"
-      "LED node=%s IP=%s\n"
+      "LED node=%s MAC=%s link=%s channel=%u lighting-input=%s mic=%s\n"
+      "level=%.2f bass=%.2f mid=%.2f treble=%.2f\n"
       "Wi-Fi=%s SSID=%s IP=%s RSSI=%d setup=%s\nheap=%lu uptime=%lus revision=%lu\n",
       state.controls.lightsOn ? "on" : "off", state.controls.brightness,
       static_cast<unsigned long>(state.controls.color), effectName(state.controls.mode),
@@ -110,7 +112,11 @@ esp_err_t status(httpd_req_t *req) {
       state.bluetoothConnected ? "connected" : "off", state.bluetoothPlaying ? "playing" : "paused",
       state.bluetoothPcmActive ? "active" : "idle", state.speakerReady ? "ready" : "off",
       state.ledNodeConnected ? "online" : "offline",
-      *state.ledNodeIp ? state.ledNodeIp : "none",
+      *state.ledNodeMac ? state.ledNodeMac : "none",
+      state.linkReady ? "esp-now" : "starting", static_cast<unsigned>(state.linkChannel),
+      node_protocol::activeAudioName(static_cast<node_protocol::ActiveAudio>(state.ledActiveAudio)),
+      node_protocol::micStatusName(static_cast<node_protocol::MicStatus>(state.micStatus)),
+      state.level, state.bass, state.mid, state.treble,
       wifi.connected ? "connected" : "off", wifi.ssid, wifi.ip, wifi.rssi,
       wifi.setupAp ? "open" : "off", static_cast<unsigned long>(state.freeHeap),
       static_cast<unsigned long>(state.uptime / 1000), static_cast<unsigned long>(state.revision));

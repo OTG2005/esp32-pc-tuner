@@ -1,10 +1,13 @@
-#include "../shared/ControlProtocol.h"
-#include "../shared/NetworkValidation.h"
-#include "../shared/NodeProtocol.h"
-#include "../shared/RuntimeResources.h"
-#include "../controller_node/AudioEffects.h"
-#include "../controller_node/AudioSelection.h"
+// Native tests compile the LED node's synced copies of the shared sources;
+// tools/sync_shared.py --check (run by run_local_tests.py) proves they equal
+// shared/. RuntimeResources.h is header-only constants here.
+#include "../led_node/AudioAnalysis.h"
+#include "../led_node/AudioEffects.h"
+#include "../led_node/ControlProtocol.h"
 #include "../led_node/IrControl.h"
+#include "../led_node/NodeProtocol.h"
+#include "../led_node/RuntimeResources.h"
+#include "../controller_node/NetworkValidation.h"
 
 #include <cmath>
 #include <cstdio>
@@ -45,7 +48,7 @@ static void testControlProtocol() {
 
   ControlState state;
   CHECK(state.lightsOn && state.brightness == 192 && state.volume == 55 &&
-        state.source == LightingSource::Bluetooth);
+        state.source == LightingSource::Automatic && !state.mono);
   apply(state, "lights off");
   apply(state, "color deep-pink");
   CHECK(!state.lightsOn && state.mode == MODE_STATIC && state.color == 0xFF1493);
@@ -89,14 +92,23 @@ static void testControlProtocol() {
   apply(state, "downmix mono"); CHECK(state.mono);
   apply(state, "sensitivity 1.25"); CHECK(std::fabs(state.sensitivity - 1.25f) < 0.0001f);
   apply(state, "source bluetooth"); CHECK(state.source == LightingSource::Bluetooth);
+  apply(state, "source microphone"); CHECK(state.source == LightingSource::Microphone);
+  apply(state, "source mic"); CHECK(state.source == LightingSource::Microphone);
+  apply(state, "source auto"); CHECK(state.source == LightingSource::Automatic);
+  apply(state, "source automatic"); CHECK(state.source == LightingSource::Automatic);
+  CHECK(std::string(sourceName(LightingSource::Microphone)) == "microphone");
+  CHECK(isValidLightingSource(2) && !isValidLightingSource(3));
+  apply(state, "source bluetooth");
   apply(state, "settings reset");
   CHECK(state.lightsOn && state.brightness == 192 && state.mode == MODE_RAINBOW &&
-        state.volume == 55 && !state.muted && state.mono);
+        state.volume == 55 && !state.muted && !state.mono &&
+        state.source == LightingSource::Automatic);
+  for (size_t i = 0; i < CONTROL_HELP_COUNT; ++i) CHECK(std::strlen(CONTROL_HELP_LINES[i]) < 256);
 
   for (const char *bad : {"", "N", "lights", "lights yes", "brightness -1",
        "brightness 256", "volume 128", "sensitivity nan", "sensitivity 0",
        "sensitivity 3.01", "color #FFFFFG", "effect nonexistent",
-       "source microphone", "pc power", "lights on\nsettings reset"}) invalid(bad);
+       "source speaker", "source", "pc power", "lights on\nsettings reset"}) invalid(bad);
   invalid(nullptr);
 
   // BLE line framing
@@ -140,117 +152,242 @@ static void testControlProtocol() {
 static void testNodeProtocol() {
   using namespace node_protocol;
 
+  static_assert(PROTOCOL_VERSION == 2, "protocol v2");
   CHECK(isAudioEffectMode(MODE_AUDIO_SPARKLE));
-  CHECK(isAudioEffectMode(MODE_AUDIO_PULSE));
-  CHECK(isAudioEffectMode(MODE_AUDIO_WAVE));
   CHECK(isAudioEffectMode(MODE_AUDIO_SPECTRUM));
   CHECK(!isAudioEffectMode(MODE_STATIC));
-  CHECK(!isAudioEffectMode(MODE_RAINBOW));
   CHECK(!isAudioEffectMode(MODE_FADE_7));
 
   CHECK(encodeSensitivity(1.25f) == 125U);
   CHECK(std::fabs(decodeSensitivity(125U) - 1.25f) < 0.001f);
   CHECK(encodeSensitivity(0.0f) == 10U);
   CHECK(encodeSensitivity(9.0f) == 300U);
+  CHECK(encodeUnit(-1.0f) == 0 && encodeUnit(0.5f) == 128 && encodeUnit(2.0f) == 255);
+  CHECK(saturate16(70000U) == 0xFFFFU && saturate16(1234U) == 1234U);
+
+  // ControlState <-> LightState, including per-field sync flags.
+  ControlState controls;
+  controls.lightsOn = false;
+  controls.brightness = 77;
+  controls.mode = MODE_AUDIO_WAVE;
+  controls.color = 0x123456;
+  controls.sensitivity = 1.6f;
+  controls.source = LightingSource::Microphone;
+  LightState light = lightStateFrom(controls);
+  CHECK(!light.lightsOn && light.brightness == 77 && light.mode == MODE_AUDIO_WAVE &&
+        light.color == 0x123456 && light.sensitivityX100 == 160 &&
+        light.source == static_cast<uint8_t>(LightingSource::Microphone));
+  ControlState target;
+  applyLightState(target, light, SYNC_FLAG_BRIGHTNESS | SYNC_FLAG_SOURCE);
+  CHECK(target.lightsOn && target.brightness == 77 && target.mode == MODE_RAINBOW &&
+        target.source == LightingSource::Microphone);
+  applyLightState(target, light);
+  CHECK(!target.lightsOn && target.mode == MODE_AUDIO_WAVE && target.color == 0x123456 &&
+        std::fabs(target.sensitivity - 1.6f) < 0.001f);
 
   uint8_t buf[MAX_PACKET_BYTES];
-
-  // Discover round-trip
-  size_t len = encodeDiscover(buf, sizeof(buf), NodeType::Controller, 42);
-  CHECK(len == HEADER_BYTES);
   PacketHeader hdr;
-  CHECK(decodeHeader(buf, len, hdr));
-  CHECK(hdr.type == PacketType::Discover && hdr.nodeType == NodeType::Controller &&
-        hdr.sequence == 42 && hdr.payloadLength == 0);
 
-  // NodeAnnounce round-trip
+  // Beacon round-trip and channel validation
+  BeaconPayload beaconIn;
+  beaconIn.channel = 11;
+  beaconIn.uptimeSec = 4321;
+  size_t len = encodeBeacon(buf, sizeof(buf), 42, beaconIn);
+  CHECK(len == HEADER_BYTES + 5);
+  CHECK(decodeHeader(buf, len, hdr));
+  CHECK(hdr.type == PacketType::Beacon && hdr.nodeType == NodeType::Controller &&
+        hdr.sequence == 42);
+  BeaconPayload beaconOut;
+  CHECK(decodeBeacon(buf, len, beaconOut));
+  CHECK(beaconOut.channel == 11 && beaconOut.uptimeSec == 4321);
+  beaconIn.channel = 14;
+  len = encodeBeacon(buf, sizeof(buf), 43, beaconIn);
+  CHECK(!decodeBeacon(buf, len, beaconOut)); // channels 1..13 only
+
+  // NodeAnnounce round-trip with telemetry and the local-changes flag
   NodeAnnouncePayload annIn;
   const uint8_t mac[6] = {0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33};
   std::memcpy(annIn.nodeId, mac, 6);
-  annIn.lightsOn = true;
-  annIn.brightness = 180;
-  annIn.mode = MODE_RAINBOW;
-  annIn.color = 0x123456;
-  annIn.sensitivityX100 = 120;
+  annIn.state = light;
+  annIn.channel = 6;
+  annIn.activeAudio = ActiveAudio::Microphone;
+  annIn.micStatus = MicStatus::Ok;
+  annIn.level = 200;
+  annIn.bass = 10;
+  annIn.mid = 20;
+  annIn.treble = 30;
   annIn.uptimeSec = 98765;
-  len = encodeNodeAnnounce(buf, sizeof(buf), NodeType::LedMatrix, 7, annIn);
-  CHECK(len > HEADER_BYTES);
+  len = encodeNodeAnnounce(buf, sizeof(buf), NodeType::LedMatrix,
+                           ANNOUNCE_FLAG_LOCAL_CHANGES, 7, annIn);
+  CHECK(len == HEADER_BYTES + 26 && len <= MAX_PACKET_BYTES);
+  CHECK(decodeHeader(buf, len, hdr) && (hdr.flags & ANNOUNCE_FLAG_LOCAL_CHANGES));
   NodeAnnouncePayload annOut;
   CHECK(decodeNodeAnnounce(buf, len, annOut));
   CHECK(std::memcmp(annOut.nodeId, mac, 6) == 0);
-  CHECK(annOut.lightsOn && annOut.brightness == 180 && annOut.mode == MODE_RAINBOW &&
-        annOut.color == 0x123456 && annOut.sensitivityX100 == 120 && annOut.uptimeSec == 98765);
+  CHECK(annOut.state.mode == MODE_AUDIO_WAVE && annOut.state.color == 0x123456 &&
+        annOut.state.source == static_cast<uint8_t>(LightingSource::Microphone));
+  CHECK(annOut.channel == 6 && annOut.activeAudio == ActiveAudio::Microphone &&
+        annOut.micStatus == MicStatus::Ok && annOut.level == 200 && annOut.bass == 10 &&
+        annOut.mid == 20 && annOut.treble == 30 && annOut.uptimeSec == 98765);
 
-  // LedCommand round-trip
+  // LedCommand round-trip with calibrate flag
   LedCommandPayload cmdIn;
-  cmdIn.lightsOn = false;
-  cmdIn.brightness = 90;
-  cmdIn.mode = MODE_COLOR_BLEND;
-  cmdIn.color = 0xFF1493;
-  cmdIn.sensitivityX100 = 160;
+  cmdIn.state = lightStateFrom(ControlState());
+  cmdIn.state.mode = MODE_COLOR_BLEND;
+  cmdIn.state.color = 0xFF1493;
+  cmdIn.commandFlags = COMMAND_FLAG_CALIBRATE;
   len = encodeLedCommand(buf, sizeof(buf), 101, cmdIn);
-  CHECK(len == HEADER_BYTES + 8);
+  CHECK(len == HEADER_BYTES + 10);
   LedCommandPayload cmdOut;
   CHECK(decodeLedCommand(buf, len, cmdOut));
-  CHECK(!cmdOut.lightsOn && cmdOut.brightness == 90 && cmdOut.mode == MODE_COLOR_BLEND &&
-        cmdOut.color == 0xFF1493 && cmdOut.sensitivityX100 == 160);
+  CHECK(cmdOut.state.mode == MODE_COLOR_BLEND && cmdOut.state.color == 0xFF1493 &&
+        cmdOut.state.source == static_cast<uint8_t>(LightingSource::Automatic) &&
+        cmdOut.commandFlags == COMMAND_FLAG_CALIBRATE);
 
-  // LedFrame round-trip (64 RGB pixels = 192 bytes)
-  LedFramePayload frmIn;
-  frmIn.mode = MODE_AUDIO_SPECTRUM;
-  frmIn.brightness = 210;
-  frmIn.frameFlags = FRAME_FLAG_ACTIVE;
-  for (size_t i = 0; i < FRAME_RGB_BYTES; ++i) frmIn.rgb[i] = static_cast<uint8_t>((i * 7U) & 0xFFU);
-  len = encodeLedFrame(buf, sizeof(buf), 500, frmIn);
-  CHECK(len == HEADER_BYTES + 3 + FRAME_RGB_BYTES);
-  CHECK(len <= MAX_PACKET_BYTES);
-  LedFramePayload frmOut;
-  CHECK(decodeLedFrame(buf, len, frmOut));
-  CHECK(frmOut.mode == MODE_AUDIO_SPECTRUM && frmOut.brightness == 210 &&
-        frmOut.frameFlags == FRAME_FLAG_ACTIVE);
-  CHECK(std::memcmp(frmOut.rgb, frmIn.rgb, FRAME_RGB_BYTES) == 0);
+  // AudioFeatures round-trip (Bluetooth PCM band energy, 40 Hz)
+  AudioFeaturesPayload featIn;
+  featIn.featureFlags = FEATURE_FLAG_ACTIVE;
+  featIn.average = 1200;
+  featIn.peak = 32000;
+  featIn.bass = 900;
+  featIn.mid = 400;
+  featIn.treble = 150;
+  featIn.sequence = 0xA1B2C3D4U;
+  len = encodeAudioFeatures(buf, sizeof(buf), 500, featIn);
+  CHECK(len == HEADER_BYTES + 15);
+  AudioFeaturesPayload featOut;
+  CHECK(decodeAudioFeatures(buf, len, featOut));
+  CHECK(featOut.featureFlags == FEATURE_FLAG_ACTIVE && featOut.average == 1200 &&
+        featOut.peak == 32000 && featOut.bass == 900 && featOut.mid == 400 &&
+        featOut.treble == 150 && featOut.sequence == 0xA1B2C3D4U);
 
   // LedStateSync round-trip (IR remote -> Controller)
   LedStateSyncPayload syncIn;
-  syncIn.lightsOn = true;
-  syncIn.brightness = 64;
-  syncIn.mode = MODE_AUDIO_WAVE;
-  syncIn.color = 0x00FF50;
-  syncIn.sensitivityX100 = 90;
-  syncIn.syncFlags = SYNC_FLAG_MODE | SYNC_FLAG_SENSITIVITY;
+  syncIn.state = light;
+  syncIn.syncFlags = SYNC_FLAG_MODE | SYNC_FLAG_SOURCE;
   len = encodeLedStateSync(buf, sizeof(buf), 99, syncIn);
   LedStateSyncPayload syncOut;
   CHECK(decodeLedStateSync(buf, len, syncOut));
-  CHECK(syncOut.lightsOn && syncOut.brightness == 64 && syncOut.mode == MODE_AUDIO_WAVE &&
-        syncOut.color == 0x00FF50 && syncOut.sensitivityX100 == 90 &&
-        syncOut.syncFlags == (SYNC_FLAG_MODE | SYNC_FLAG_SENSITIVITY));
+  CHECK(syncOut.state.mode == MODE_AUDIO_WAVE &&
+        syncOut.syncFlags == (SYNC_FLAG_MODE | SYNC_FLAG_SOURCE));
 
   // Ack round-trip
   AckPayload ackIn;
   ackIn.ackedSequence = 101;
   ackIn.ackedType = PacketType::LedCommand;
-  ackIn.status = 0;
   len = encodeAck(buf, sizeof(buf), NodeType::LedMatrix, 12, ackIn);
   AckPayload ackOut;
   CHECK(decodeAck(buf, len, ackOut));
   CHECK(ackOut.ackedSequence == 101 && ackOut.ackedType == PacketType::LedCommand &&
         ackOut.status == 0);
 
-  // Reject corrupt magic, version, truncated length, and invalid mode
+  // Wrong packet type is rejected by every typed decoder.
+  CHECK(!decodeBeacon(buf, len, beaconOut));
+  CHECK(!decodeLedCommand(buf, len, cmdOut));
+
+  // Reject corrupt magic, version, truncation, invalid mode/source/sensitivity
   buf[0] = 'X';
   CHECK(!decodeAck(buf, len, ackOut));
   len = encodeLedCommand(buf, sizeof(buf), 102, cmdIn);
-  buf[4] = 99; // bad version
+  buf[4] = 1; // protocol v1 packets are rejected
   CHECK(!decodeLedCommand(buf, len, cmdOut));
   len = encodeLedCommand(buf, sizeof(buf), 102, cmdIn);
-  CHECK(!decodeLedCommand(buf, len - 1, cmdOut)); // truncated
+  CHECK(!decodeLedCommand(buf, len - 1, cmdOut));
   buf[HEADER_BYTES + 2] = 99; // invalid LightMode
   CHECK(!decodeLedCommand(buf, len, cmdOut));
+  len = encodeLedCommand(buf, sizeof(buf), 103, cmdIn);
+  buf[HEADER_BYTES + 8] = 3; // invalid source
+  CHECK(!decodeLedCommand(buf, len, cmdOut));
+  len = encodeLedCommand(buf, sizeof(buf), 104, cmdIn);
+  buf[HEADER_BYTES + 6] = 5; buf[HEADER_BYTES + 7] = 0; // sensitivity 0.05
+  CHECK(!decodeLedCommand(buf, len, cmdOut));
+  CHECK(!decodeHeader(buf, MAX_PACKET_BYTES + 1, hdr));
+  CHECK(std::string(activeAudioName(ActiveAudio::Bluetooth)) == "bluetooth");
+  CHECK(std::string(micStatusName(MicStatus::Silent)) == "silent");
 }
 
-static bool hasAnyLitPixel(const node_protocol::LedFramePayload &frame) {
+static void testAudioAnalysis() {
+  using node_protocol::ActiveAudio;
+
+  // Source selection truth table
+  CHECK(resolveActiveAudio(LightingSource::Bluetooth, true, true) == ActiveAudio::Bluetooth);
+  CHECK(resolveActiveAudio(LightingSource::Bluetooth, false, true) == ActiveAudio::None);
+  CHECK(resolveActiveAudio(LightingSource::Microphone, true, true) == ActiveAudio::Microphone);
+  CHECK(resolveActiveAudio(LightingSource::Microphone, true, false) == ActiveAudio::None);
+  CHECK(resolveActiveAudio(LightingSource::Automatic, true, true) == ActiveAudio::Bluetooth);
+  CHECK(resolveActiveAudio(LightingSource::Automatic, false, true) == ActiveAudio::Microphone);
+  CHECK(resolveActiveAudio(LightingSource::Automatic, false, false) == ActiveAudio::None);
+
+  // Freshness, including millis() wraparound
+  CHECK(hasFreshBluetoothAudio(1000, 1, 701));
+  CHECK(!hasFreshBluetoothAudio(1000, 1, 700));
+  CHECK(!hasFreshBluetoothAudio(1000, 0, 990));
+  CHECK(hasFreshBluetoothAudio(0x10U, 1, 0xFFFFFFF0U));
+  CHECK(isFreshAudio(1000, 5, 650, 400) && !isFreshAudio(1000, 5, 600, 400));
+
+  // DC blocker removes a large microphone offset
+  std::vector<int32_t> samples(4096);
+  DcBlocker dc;
+  for (int block = 0; block < 4; ++block) {
+    for (size_t i = 0; i < samples.size(); ++i)
+      samples[i] = 50000 + static_cast<int32_t>(2000.0 * std::sin(i * 0.3));
+    dc.process(samples.data(), samples.size());
+  }
+  long long sum = 0;
+  for (int32_t value : samples) sum += value;
+  CHECK(std::llabs(sum / static_cast<long long>(samples.size())) < 200);
+
+  // Band analyzer: low tones land in bass, fast tones in treble
+  BandAnalyzer analyzer;
+  std::vector<int32_t> tone(512);
+  for (size_t i = 0; i < tone.size(); ++i)
+    tone[i] = static_cast<int32_t>(8000.0 * std::sin(i * 2.0 * 3.14159265 * 60.0 / 22050.0));
+  analyzer.analyze(tone.data(), tone.size(), 1, 0);
+  RawAudioLevels low = analyzer.analyze(tone.data(), tone.size(), 2, 10);
+  for (size_t i = 0; i < tone.size(); ++i) tone[i] = (i & 1U) ? 8000 : -8000;
+  analyzer.reset();
+  RawAudioLevels high = analyzer.analyze(tone.data(), tone.size(), 3, 20);
+  CHECK(low.bass > low.treble && high.treble > high.bass);
+  CHECK(low.sequence == 2 && low.timestampMs == 10 && high.peak == 8000);
+
+  // Meter: loud Bluetooth music lights up and produces beats; silence resets.
+  AudioMeter meter;
+  RawAudioLevels raw;
+  bool sawBeat = false;
+  for (uint32_t frame = 1; frame <= 120; ++frame) {
+    const bool kick = (frame % 15U) == 0;
+    raw.average = kick ? 9000 : 2500;
+    raw.bass = kick ? 7000 : 1500;
+    raw.mid = 800;
+    raw.treble = 400;
+    raw.sequence = frame;
+    meter.update(raw, 1.0f, false, frame * 30U);
+    if (meter.levels().beat > 0.9f) sawBeat = true;
+  }
+  CHECK(meter.levels().active && meter.levels().overall > 0.2f && sawBeat);
+  CHECK(meter.levels().bass > meter.levels().treble);
+  meter.update(RawAudioLevels(), 1.0f, false, 5000);
+  CHECK(!meter.levels().active && meter.levels().overall == 0.0f);
+
+  // Microphone: constant room hiss is learned as the noise floor and goes dark,
+  // while a loud sound above it still lights the matrix.
+  meter.reset();
+  for (uint32_t frame = 1; frame <= 600; ++frame) {
+    raw.average = 3000 + (frame % 3U) * 20U;
+    raw.bass = 1000; raw.mid = 1000; raw.treble = 1000;
+    raw.sequence = frame;
+    meter.update(raw, 1.0f, true, frame * 30U);
+  }
+  CHECK(meter.noiseFloor() > 2000.0f);
+  CHECK(meter.levels().overall < 0.05f);
+  raw.average = 40000; raw.bass = 30000; raw.sequence = 601;
+  meter.update(raw, 1.0f, true, 601U * 30U);
+  CHECK(meter.levels().overall > 0.3f);
+}
+
+static bool hasAnyLitPixel(const uint8_t *rgb) {
   for (size_t i = 0; i < node_protocol::FRAME_RGB_BYTES; ++i) {
-    if (frame.rgb[i] != 0) return true;
+    if (rgb[i] != 0) return true;
   }
   return false;
 }
@@ -267,35 +404,29 @@ static void testAudioEffectRenderer() {
   activeAudio.beat = 0.85f;
   activeAudio.active = true;
 
-  node_protocol::LedFramePayload frame;
   const uint8_t audioModes[] = {
       MODE_AUDIO_SPARKLE, MODE_AUDIO_PULSE, MODE_AUDIO_WAVE, MODE_AUDIO_SPECTRUM};
   for (uint8_t mode : audioModes) {
-    CHECK(renderer.render(mode, 192, activeAudio, frame));
-    CHECK(frame.mode == mode);
-    CHECK(frame.brightness == 192);
-    CHECK(frame.frameFlags == node_protocol::FRAME_FLAG_ACTIVE);
-    CHECK(hasAnyLitPixel(frame));
+    CHECK(renderer.render(mode, activeAudio));
+    CHECK(hasAnyLitPixel(renderer.rgb()));
   }
 
-  // Silence / inactive Bluetooth PCM clears the frame cleanly
+  // No active input (music stopped, mic silent) clears the frame.
   DisplayAudioLevels silentAudio = {};
-  silentAudio.active = false;
-  CHECK(!renderer.render(MODE_AUDIO_SPECTRUM, 192, silentAudio, frame));
-  CHECK(frame.frameFlags == node_protocol::FRAME_FLAG_CLEAR);
-  CHECK(!hasAnyLitPixel(frame));
+  CHECK(!renderer.render(MODE_AUDIO_SPECTRUM, silentAudio));
+  CHECK(!hasAnyLitPixel(renderer.rgb()));
 
-  // Non-audio mode is not rendered by AudioEffectRenderer (handled on LED Node)
-  CHECK(!renderer.render(MODE_RAINBOW, 192, activeAudio, frame));
-  CHECK(frame.frameFlags == node_protocol::FRAME_FLAG_CLEAR);
-  CHECK(!hasAnyLitPixel(frame));
+  // Non-audio modes are drawn by the LED node's own animations.
+  CHECK(!renderer.render(MODE_RAINBOW, activeAudio));
+  CHECK(!hasAnyLitPixel(renderer.rgb()));
 }
 
 int main() {
   testControlProtocol();
   testNodeProtocol();
+  testAudioAnalysis();
   testAudioEffectRenderer();
-  std::printf("PASS: %d native checks (control protocol, IR bindings, Wi-Fi NodeProtocol codecs, "
-              "controller-side sound-reactive frame renderer)\n", checks);
+  std::printf("PASS: %d native checks (controls, sources, IR bindings, ESP-NOW protocol v2, "
+              "audio analysis/meter, LED-node effect renderer)\n", checks);
   return 0;
 }

@@ -1,30 +1,23 @@
 #pragma once
 
-// Portable sound-reactive 8x8 RGB frame generator running on the Controller.
-// Produces logical (x, y) RGB24 frames (y=0 is bottom row) to stream over
-// Wi-Fi UDP to the LED Node; zero NeoPixel hardware dependency.
+// Portable sound-reactive 8x8 RGB frame generator running on the LED node.
+// Produces logical (x, y) RGB24 frames (y=0 is the bottom row) from whichever
+// audio source is active (Bluetooth features or the INMP441 microphone).
+// No NeoPixel dependency, so the native tests can exercise it.
+#include "AudioAnalysis.h"
 #include "ControlProtocol.h"
 #include "NodeProtocol.h"
 #include <stdint.h>
-
-struct DisplayAudioLevels {
-  float overall = 0.0f;
-  float bass = 0.0f;
-  float mid = 0.0f;
-  float treble = 0.0f;
-  float beat = 0.0f;
-  bool active = false;
-};
 
 class AudioEffectRenderer {
  public:
   void reset();
   void seed(uint32_t value);
 
-  // Renders the active sound-reactive mode into payload.rgb (192 bytes).
-  // Returns true if an active visual frame was rendered, false if cleared/idle.
-  bool render(uint8_t mode, uint8_t brightness, const DisplayAudioLevels &audio,
-              node_protocol::LedFramePayload &outFrame);
+  // Renders the sound-reactive mode into rgb() (192 bytes, (y*8+x)*3 = R,G,B).
+  // Returns true if an active frame was rendered, false if cleared/idle.
+  bool render(uint8_t mode, const DisplayAudioLevels &audio);
+  const uint8_t *rgb() const { return frameRgb_; }
 
  private:
   void clearBuffer();

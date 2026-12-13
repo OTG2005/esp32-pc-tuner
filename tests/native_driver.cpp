@@ -1,6 +1,6 @@
-#include "../sketch_may4a/ControlProtocol.h"
-#include "../sketch_may4a/NetworkValidation.h"
-#include "../sketch_may4a/IrControl.h"
+#include "../led_node/ControlProtocol.h"
+#include "../controller_node/NetworkValidation.h"
+#include "../led_node/IrControl.h"
 #include <iomanip>
 #include <iostream>
 #include <sstream>

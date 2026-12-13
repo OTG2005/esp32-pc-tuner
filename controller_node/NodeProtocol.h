@@ -1,28 +1,46 @@
 #pragma once
 
-// Portable Wi-Fi UDP protocol shared by the Controller, LED Node, future
-// companion nodes (e.g. PC Power / Sensors), and native C++ unit tests.
+// Portable ESP-NOW packet protocol shared by the Controller (main ESP32),
+// the LED Node, future companion nodes (PC power / sensors) and the native
+// C++ unit tests. Packets are transport-independent byte buffers.
 #include "ControlProtocol.h"
 #include <stddef.h>
 #include <stdint.h>
 
 namespace node_protocol {
 
-constexpr uint16_t UDP_PORT = 4210;
-constexpr uint8_t PROTOCOL_VERSION = 1;
+constexpr uint8_t PROTOCOL_VERSION = 2;
 constexpr uint8_t MATRIX_WIDTH = 8;
 constexpr uint8_t MATRIX_HEIGHT = 8;
 constexpr uint16_t PIXEL_COUNT = MATRIX_WIDTH * MATRIX_HEIGHT;
 constexpr size_t FRAME_RGB_BYTES = PIXEL_COUNT * 3U;
 
 constexpr size_t HEADER_BYTES = 12;
-constexpr size_t MAX_PACKET_BYTES = 256;
+// Every packet is far below the 250-byte ESP-NOW limit; the link layer drops
+// anything larger than this, which also bounds its receive queue.
+constexpr size_t MAX_PACKET_BYTES = 64;
 
-constexpr uint32_t ANNOUNCE_INTERVAL_MS = 3000;
-constexpr uint32_t NODE_OFFLINE_TIMEOUT_MS = 10000;
-constexpr uint32_t FRAME_TIMEOUT_MS = 500;
-constexpr uint32_t COMMAND_RETRY_INTERVAL_MS = 120;
-constexpr uint8_t COMMAND_MAX_RETRIES = 3;
+// Controller beacon: tells the LED node which Wi-Fi channel and MAC to use.
+// Frequent enough that a scanning LED node hears one during a single dwell.
+constexpr uint32_t BEACON_INTERVAL_MS = 250;
+// LED node heartbeat + telemetry to the Controller.
+constexpr uint32_t ANNOUNCE_INTERVAL_MS = 1000;
+// Controller marks the LED node offline after this much silence.
+constexpr uint32_t NODE_OFFLINE_TIMEOUT_MS = 6000;
+// LED node starts scanning channels after this much controller silence.
+constexpr uint32_t CONTROLLER_LOST_TIMEOUT_MS = 3000;
+// LED node dwell time on each channel while scanning (1..13): a full sweep
+// takes about 4 s; the last good channel is tried first.
+constexpr uint32_t CHANNEL_DWELL_MS = 300;
+constexpr uint8_t MIN_CHANNEL = 1;
+constexpr uint8_t MAX_CHANNEL = 13;
+// Bluetooth audio features: Controller -> LED node, about 40 per second.
+constexpr uint32_t FEATURES_INTERVAL_MS = 25;
+// LED node treats Bluetooth features older than this as "music stopped".
+constexpr uint32_t FEATURES_TIMEOUT_MS = 400;
+// Reliable commands/syncs are retried until acknowledged (~1.2 s total).
+constexpr uint32_t COMMAND_RETRY_INTERVAL_MS = 150;
+constexpr uint8_t COMMAND_MAX_RETRIES = 8;
 
 enum class NodeType : uint8_t {
   Controller = 0,
@@ -32,18 +50,21 @@ enum class NodeType : uint8_t {
 };
 
 enum class PacketType : uint8_t {
-  Discover = 1,
+  Beacon = 1,
   NodeAnnounce = 2,
   LedCommand = 3,
-  LedFrame = 4,
+  AudioFeatures = 4,
   LedStateSync = 5,
   Ack = 6
 };
 
-enum FrameFlags : uint8_t {
-  FRAME_FLAG_NONE = 0,
-  FRAME_FLAG_ACTIVE = 1 << 0,
-  FRAME_FLAG_CLEAR = 1 << 1
+// What actually drives the LED board's music effects right now.
+enum class ActiveAudio : uint8_t { None = 0, Bluetooth = 1, Microphone = 2 };
+
+enum class MicStatus : uint8_t {
+  NotStarted = 0, // I2S driver failed or the node is still booting
+  Ok = 1,         // samples are arriving and contain signal
+  Silent = 2      // samples arrive but are all zero: check wiring/L-R pin
 };
 
 enum SyncFlags : uint8_t {
@@ -52,49 +73,83 @@ enum SyncFlags : uint8_t {
   SYNC_FLAG_BRIGHTNESS = 1 << 1,
   SYNC_FLAG_MODE = 1 << 2,
   SYNC_FLAG_COLOR = 1 << 3,
-  SYNC_FLAG_SENSITIVITY = 1 << 4
+  SYNC_FLAG_SENSITIVITY = 1 << 4,
+  SYNC_FLAG_SOURCE = 1 << 5,
+  SYNC_FLAG_ALL = 0x3F
+};
+
+enum CommandFlags : uint8_t {
+  COMMAND_FLAG_NONE = 0,
+  COMMAND_FLAG_CALIBRATE = 1 << 0 // reset audio meters / effect history
+};
+
+enum AnnounceFlags : uint8_t {
+  ANNOUNCE_FLAG_NONE = 0,
+  // The LED node changed lights locally (IR) while the controller was away.
+  ANNOUNCE_FLAG_LOCAL_CHANGES = 1 << 0
+};
+
+enum FeatureFlags : uint8_t {
+  FEATURE_FLAG_NONE = 0,
+  FEATURE_FLAG_ACTIVE = 1 << 0 // fresh Bluetooth PCM is playing
 };
 
 struct PacketHeader {
   uint8_t version = PROTOCOL_VERSION;
-  PacketType type = PacketType::Discover;
+  PacketType type = PacketType::Beacon;
   NodeType nodeType = NodeType::Controller;
   uint8_t flags = 0;
   uint16_t sequence = 0;
   uint16_t payloadLength = 0;
 };
 
-struct NodeAnnouncePayload {
-  uint8_t nodeId[6] = {};
+// Lighting state exchanged in both directions (9 bytes on the wire).
+struct LightState {
   bool lightsOn = true;
   uint8_t brightness = 192;
   uint8_t mode = MODE_RAINBOW;
   uint32_t color = 0xFFFFFF;
   uint16_t sensitivityX100 = 100;
+  uint8_t source = static_cast<uint8_t>(LightingSource::Automatic);
+};
+
+struct BeaconPayload {
+  uint8_t channel = 1;
+  uint32_t uptimeSec = 0;
+};
+
+struct NodeAnnouncePayload {
+  uint8_t nodeId[6] = {};
+  LightState state = {};
+  uint8_t channel = 0;
+  ActiveAudio activeAudio = ActiveAudio::None;
+  MicStatus micStatus = MicStatus::NotStarted;
+  uint8_t level = 0;  // 0..255 smoothed meter values on the LED node
+  uint8_t bass = 0;
+  uint8_t mid = 0;
+  uint8_t treble = 0;
   uint32_t uptimeSec = 0;
 };
 
 struct LedCommandPayload {
-  bool lightsOn = true;
-  uint8_t brightness = 192;
-  uint8_t mode = MODE_RAINBOW;
-  uint32_t color = 0xFFFFFF;
-  uint16_t sensitivityX100 = 100;
+  LightState state = {};
+  uint8_t commandFlags = COMMAND_FLAG_NONE;
 };
 
-struct LedFramePayload {
-  uint8_t mode = MODE_AUDIO_SPECTRUM;
-  uint8_t brightness = 192;
-  uint8_t frameFlags = FRAME_FLAG_ACTIVE;
-  uint8_t rgb[FRAME_RGB_BYTES] = {}; // Logical order: (y * 8 + x) * 3 -> R,G,B
+// Raw Bluetooth PCM band energy measured on the Controller. The LED node runs
+// the smoothing/beat meter, so Bluetooth and microphone share one pipeline.
+struct AudioFeaturesPayload {
+  uint8_t featureFlags = FEATURE_FLAG_NONE;
+  uint16_t average = 0;
+  uint16_t peak = 0;
+  uint16_t bass = 0;
+  uint16_t mid = 0;
+  uint16_t treble = 0;
+  uint32_t sequence = 0;
 };
 
 struct LedStateSyncPayload {
-  bool lightsOn = true;
-  uint8_t brightness = 192;
-  uint8_t mode = MODE_RAINBOW;
-  uint32_t color = 0xFFFFFF;
-  uint16_t sensitivityX100 = 100;
+  LightState state = {};
   uint8_t syncFlags = SYNC_FLAG_NONE;
 };
 
@@ -109,7 +164,7 @@ inline bool isAudioEffectMode(uint8_t mode) {
 }
 
 inline uint16_t encodeSensitivity(float sensitivity) {
-  if (sensitivity < 0.1f) sensitivity = 0.1f;
+  if (!(sensitivity >= 0.1f)) sensitivity = 0.1f;
   if (sensitivity > 3.0f) sensitivity = 3.0f;
   return static_cast<uint16_t>(sensitivity * 100.0f + 0.5f);
 }
@@ -120,12 +175,33 @@ inline float decodeSensitivity(uint16_t sensitivityX100) {
   return static_cast<float>(sensitivityX100) / 100.0f;
 }
 
+inline uint8_t encodeUnit(float value) {
+  if (!(value > 0.0f)) return 0;
+  if (value >= 1.0f) return 255;
+  return static_cast<uint8_t>(value * 255.0f + 0.5f);
+}
+
+inline uint16_t saturate16(uint32_t value) {
+  return value > 0xFFFFU ? 0xFFFFU : static_cast<uint16_t>(value);
+}
+
+// ControlState <-> LightState (audio/speaker fields stay on the Controller).
+LightState lightStateFrom(const ControlState &controls);
+void applyLightState(ControlState &controls, const LightState &state,
+                     uint8_t syncFlags = SYNC_FLAG_ALL);
+
+const char *activeAudioName(ActiveAudio audio);
+const char *micStatusName(MicStatus status);
+
 bool decodeHeader(const uint8_t *buffer, size_t length, PacketHeader &header);
 
-size_t encodeDiscover(uint8_t *out, size_t capacity, NodeType sender, uint16_t sequence);
+size_t encodeBeacon(uint8_t *out, size_t capacity, uint16_t sequence,
+                    const BeaconPayload &payload);
+bool decodeBeacon(const uint8_t *buffer, size_t length, BeaconPayload &payload);
 
 size_t encodeNodeAnnounce(uint8_t *out, size_t capacity, NodeType nodeType,
-                          uint16_t sequence, const NodeAnnouncePayload &payload);
+                          uint8_t announceFlags, uint16_t sequence,
+                          const NodeAnnouncePayload &payload);
 bool decodeNodeAnnounce(const uint8_t *buffer, size_t length,
                         NodeAnnouncePayload &payload);
 
@@ -134,10 +210,10 @@ size_t encodeLedCommand(uint8_t *out, size_t capacity, uint16_t sequence,
 bool decodeLedCommand(const uint8_t *buffer, size_t length,
                       LedCommandPayload &payload);
 
-size_t encodeLedFrame(uint8_t *out, size_t capacity, uint16_t sequence,
-                      const LedFramePayload &payload);
-bool decodeLedFrame(const uint8_t *buffer, size_t length,
-                    LedFramePayload &payload);
+size_t encodeAudioFeatures(uint8_t *out, size_t capacity, uint16_t sequence,
+                           const AudioFeaturesPayload &payload);
+bool decodeAudioFeatures(const uint8_t *buffer, size_t length,
+                         AudioFeaturesPayload &payload);
 
 size_t encodeLedStateSync(uint8_t *out, size_t capacity, uint16_t sequence,
                           const LedStateSyncPayload &payload);

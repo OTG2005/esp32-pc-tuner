@@ -12,7 +12,10 @@ enum LightMode : uint8_t {
   MODE_AUDIO_PULSE = 11, MODE_AUDIO_WAVE = 12, MODE_AUDIO_SPECTRUM = 13
 };
 
-enum class LightingSource : uint8_t { Bluetooth };
+// Audio input that drives the music lighting effects on the LED board.
+// Automatic: Bluetooth music while it plays, otherwise the LED board microphone.
+enum class LightingSource : uint8_t { Bluetooth = 0, Microphone = 1, Automatic = 2 };
+constexpr uint8_t LIGHTING_SOURCE_COUNT = 3;
 enum class CommandKind : uint8_t {
   Lights, Brightness, Color, Effect, Sensitivity, Source, Volume, Mute,
   Downmix, Audio, WifiReconnect, Status, Help, Reset, Calibrate, WifiStatus
@@ -33,10 +36,10 @@ struct ControlState {
   uint8_t mode = MODE_RAINBOW;
   uint32_t color = 0xFFFFFF;
   float sensitivity = 1.0f;
-  LightingSource source = LightingSource::Bluetooth;
+  LightingSource source = LightingSource::Automatic;
   uint8_t volume = 55; // AVRCP scale: 0..127, independent of LED brightness.
   bool muted = false;
-  bool mono = true;
+  bool mono = false; // false = true stereo across the two MAX98357A amplifiers.
 };
 
 enum ControlAction : uint16_t {
@@ -68,6 +71,7 @@ ControlResult applyControlCommand(ControlState &state, const ControlCommand &com
 bool isReadOnlyCommand(CommandKind kind);
 const char *effectName(uint8_t mode);
 const char *sourceName(LightingSource source);
+bool isValidLightingSource(uint8_t value);
 const char *commandName(CommandKind kind);
 
 // Length-bounded UART/BLE framing. LF, CRLF or CR commits a complete command.

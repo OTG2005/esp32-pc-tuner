@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from local_server import make_server
 from build_web import build
 from start_remote import target_address, check_device
+from sync_shared import sync
 
 
 def msvc_environment():
@@ -54,10 +55,15 @@ def compile_native():
     if not compiler:
         raise RuntimeError("Install a native C++ compiler.")
     suffix = ".exe" if os.name == "nt" else ""
+    if sync(check_only=True):
+        raise RuntimeError("shared/ and the sketch copies differ; run python tools/sync_shared.py")
+    common = [str(ROOT / "led_node/ControlProtocol.cpp"), str(ROOT / "led_node/IrControl.cpp")]
+    extra = {"native_tests": [str(ROOT / "led_node/NodeProtocol.cpp"),
+                              str(ROOT / "led_node/AudioAnalysis.cpp"),
+                              str(ROOT / "led_node/AudioEffects.cpp")],
+             "native_driver": []}
     for name in ("native_tests", "native_driver"):
-        sources = [str(ROOT / "tests" / f"{name}.cpp"),
-                   str(ROOT / "sketch_may4a/ControlProtocol.cpp"),
-                   str(ROOT / "sketch_may4a/IrControl.cpp")]
+        sources = [str(ROOT / "tests" / f"{name}.cpp"), *common, *extra[name]]
         executable = BUILD / (name + suffix)
         command = [compiler, "/nologo", "/std:c++17", "/EHsc", "/W4", "/WX",
                    "/D_CRT_SECURE_NO_WARNINGS", *sources,
@@ -138,7 +144,7 @@ class HttpTests(unittest.TestCase):
 
     def test_invalid_commands_do_not_change_controls(self):
         for command in ("lights yes", "brightness 256", "volume -1", "effect unknown",
-                        "pc power", "source microphone", "source automatic"):
+                        "pc power", "source speaker", "downmix surround"):
             before = self.server.native.rpc("status")["controls"]
             self.assertEqual(self.request("/api/command", "POST", command)[0], 400)
             self.assertEqual(before, self.server.native.rpc("status")["controls"])
@@ -193,9 +199,21 @@ class HttpTests(unittest.TestCase):
         self.assertTrue(all(code == 200 for code, _ in replies))
         self.assertEqual(self.server.native.rpc("status")["controls"]["brightness"], 120)
 
+    def test_page_offers_every_lighting_source_and_stereo(self):
+        page = (ROOT / "web/index.html").read_text(encoding="utf-8")
+        for command in ("source auto", "source bluetooth", "source microphone",
+                        "downmix stereo", "downmix mono"):
+            self.assertIn(f'data-c="{command}"', page)
+        for command, source in (("source microphone", "microphone"), ("source auto", "auto"),
+                                ("source bluetooth", "bluetooth")):
+            self.assertEqual(self.request("/api/command", "POST", command)[0], 200)
+            self.assertEqual(self.server.native.rpc("status")["controls"]["source"], source)
+        self.assertEqual(self.request("/api/command", "POST", "downmix stereo")[0], 200)
+        self.assertEqual(self.server.native.rpc("status")["controls"]["downmix"], "stereo")
+
     def test_gzip_roundtrip_matches_source(self):
         page = (ROOT / "web/index.html").read_bytes()
-        header = (ROOT / "sketch_may4a/WebPage.h").read_text(encoding="utf-8")
+        header = (ROOT / "controller_node/WebPage.h").read_text(encoding="utf-8")
         compressed = header.split("WEB_PAGE_GZIP[] PROGMEM = {", 1)[1].split("};", 1)[0]
         data = bytes(int(value, 16) for value in re.findall(r"0x([0-9a-f]{2})", compressed))
         self.assertEqual(gzip.decompress(data), page)
@@ -203,25 +221,33 @@ class HttpTests(unittest.TestCase):
 
 
 class ToolTests(unittest.TestCase):
-    def test_microphone_capture_and_fallback_removed(self):
-        sketch = (ROOT / "sketch_may4a/sketch_may4a.ino").read_text(encoding="utf-8")
-        for name in ("microphoneInput", "readMicrophone", "microphoneConfig",
-                     "MIC_I2S_PORT", "microphoneBuffer", "RX_MODE"):
-            self.assertNotIn(name, sketch)
-        page = (ROOT / "web/index.html").read_text(encoding="utf-8")
-        self.assertNotIn('data-c="source microphone"', page)
-        self.assertNotIn('data-c="source automatic"', page)
-        self.assertIn("Bluetooth audio only", page)
+    def test_board_roles_are_split(self):
+        controller = (ROOT / "controller_node/controller_node.ino").read_text(encoding="utf-8")
+        led = (ROOT / "led_node/led_node.ino").read_text(encoding="utf-8")
+        # Speakers/Bluetooth/web only on the main ESP32; mic/matrix/IR only on the LED board.
+        for name in ("BluetoothA2DPSink", "SPEAKER_DATA_PIN", "setupWebControl"):
+            self.assertIn(name, controller)
+            self.assertNotIn(name, led)
+        for name in ("MIC_SD_PIN", "Adafruit_NeoPixel", "IrReceiver", "i2s_read"):
+            self.assertIn(name, led)
+            self.assertNotIn(name, controller)
+        self.assertIn("set_mono_downmix(controls.mono)", controller)
+        self.assertNotIn("set_mono_downmix(true)", controller)
+        for sketch in ("controller_node", "led_node"):
+            names = {path.name for path in (ROOT / sketch).iterdir()}
+            self.assertNotIn("NodeUdp.cpp", names)
+            self.assertIn("EspNowLink.cpp", names)
+        self.assertEqual(sync(check_only=True), 0)
 
     def test_private_files_still_ignored_and_unchanged(self):
-        header = ROOT / "sketch_may4a/LocalConfig.h"
+        header = ROOT / "controller_node/LocalConfig.h"
         if not header.exists():
             self.skipTest("No private configuration in a clean checkout.")
         before = header.read_bytes()
         subprocess.run([sys.executable, str(ROOT / "tools/configure_local.py")],
                        cwd=ROOT, capture_output=True, check=True)
         self.assertEqual(header.read_bytes(), before)
-        paths = ["sketch_may4a/LocalConfig.h", "private/access.txt", ".local/firmware/test.bin"]
+        paths = ["controller_node/LocalConfig.h", "private/access.txt", ".local/firmware/test.bin"]
         result = subprocess.run(["git", "check-ignore", "--", *paths], cwd=ROOT,
                                 capture_output=True, text=True, check=True)
         self.assertEqual(result.stdout.splitlines(), paths)

@@ -1,18 +1,21 @@
 /*
-  OTL PC Tuner - Board 1: Controller & Bluetooth Speaker Unit
+  OTL PC Tuner - Board 1: Main ESP32 (Controller, Wi-Fi, Bluetooth audio, web)
+
+  Board: ESP32 DevKitC / WROOM-32, 38-pin (original ESP32: Bluetooth Classic).
 
   Responsibilities:
-    - Bluetooth Classic A2DP audio sink -> MAX98357A I2S0 TX (BCLK=26, LRC=25, DIN=22)
-    - BLE Nordic UART Service ("OTL PC Tuner BLE") for mobile/PC commands
-    - Wi-Fi provisioning + lightweight no-login web UI (http://pc-tuner.local)
-    - Bluetooth PCM audio analysis + sound-reactive 8x8 RGB frame rendering
-      (sparkle, pulse, wave, spectrum), streamed over Wi-Fi UDP to Board 2 (LED Node)
-    - Bidirectional Wi-Fi UDP node link (port 4210) with auto-discovery, command
-      ACK/retry, and IR state sync from the LED Node (extensible to future nodes)
+    - Bluetooth Classic A2DP sink -> I2S0 TX -> two MAX98357A amplifiers that
+      share BCLK=26, LRC=25, DIN=22. Each amplifier's SD pin selects the left or
+      right I2S slot, giving true stereo (see README "Stereo amplifier setup").
+    - BLE Nordic UART Service ("OTL PC Tuner BLE") for phone/PC commands.
+    - Wi-Fi: router connection, open setup hotspot, mDNS and the no-login web
+      control page (http://pc-tuner.local).
+    - ESP-NOW link to Board 2 (LED node): beacons with the current Wi-Fi channel,
+      reliable lighting commands, and ~40 Hz Bluetooth audio features so the LED
+      node can drive its music effects. The LED node needs no router at all.
+    - Persists lighting/speaker settings in NVS.
 
-  No NeoPixel matrix, IR receiver, or microphone is connected to this board.
-  Keeping LED PWM power completely off this board isolates the speaker from
-  switching noise and leaves flash/RAM headroom for Wi-Fi, web, and future nodes.
+  No LED matrix, IR receiver or microphone is attached to this board.
 */
 
 #include <Arduino.h>
@@ -21,18 +24,18 @@
 #include "AudioTools.h"
 #include "BluetoothA2DPSink.h"
 
-#include "AudioEffects.h"
-#include "AudioSelection.h"
+#include "AudioAnalysis.h"
 #include "BleControl.h"
 #include "BluetoothResources.h"
 #include "ControlBridge.h"
 #include "ControlProtocol.h"
+#include "EspNowLink.h"
 #include "NodeProtocol.h"
-#include "NodeUdp.h"
 #include "RuntimeResources.h"
 #include "TunerWiFi.h"
 #include "WebControl.h"
 
+#include <Preferences.h>
 #include <atomic>
 #include <stdarg.h>
 #include <string.h>
@@ -40,6 +43,7 @@
 
 // ------------------------------- Hardware ---------------------------------
 
+// Both MAX98357A boards are wired in parallel to these three pins.
 constexpr int SPEAKER_I2S_PORT = 0;
 constexpr int SPEAKER_BCLK_PIN = 26;
 constexpr int SPEAKER_WS_PIN = 25;
@@ -47,6 +51,7 @@ constexpr int SPEAKER_DATA_PIN = 22;
 
 constexpr char BLUETOOTH_NAME[] = "OTL PC Tuner";
 constexpr char BLE_CONTROL_NAME[] = "OTL PC Tuner BLE";
+constexpr char FIRMWARE_MARKER[] = "dual-esp32-espnow-2";
 
 // ------------------------------ Peripherals --------------------------------
 
@@ -68,17 +73,21 @@ size_t bleHelpLine = CONTROL_HELP_COUNT;
 ControlState controls;
 uint32_t controlRevision = 0;
 
-// ----------------------------- Audio meters --------------------------------
-
-struct RawAudioLevels {
-  uint32_t average;
-  uint32_t peak;
-  uint32_t bass;
-  uint32_t mid;
-  uint32_t treble;
-  uint32_t sequence;
-  uint32_t timestampMs;
+// Settings survive reboots. Saving is debounced so a burst of commands causes
+// one flash write (flash writes briefly pause both CPU cores).
+struct StoredControls {
+  uint8_t version;
+  ControlState state;
 };
+constexpr uint8_t STORED_CONTROLS_VERSION = 2;
+constexpr uint32_t SETTINGS_SAVE_DELAY_MS = 3000;
+
+Preferences controlPrefs;
+bool controlPrefsReady = false;
+bool controlsDirty = false;
+uint32_t controlsChangedMs = 0;
+
+// --------------------------- Bluetooth audio meter --------------------------
 
 // Keep this macro after the sketch's types: Arduino inserts generated function
 // prototypes at the first function, including the function inside this macro.
@@ -86,25 +95,15 @@ SET_LOOP_TASK_STACK_SIZE(runtime_resources::LOOP_STACK_BYTES);
 
 portMUX_TYPE audioMux = portMUX_INITIALIZER_UNLOCKED;
 RawAudioLevels bluetoothLevels = {};
-DisplayAudioLevels displayAudio = {};
-AudioEffectRenderer audioEffects;
 
-float audioDynamicRange = 1.0f;
-float audioFastEnvelope = 0.0f;
-float audioSlowEnvelope = 0.0f;
-uint32_t lastAudioSequence = 0;
-uint32_t lastBeatMs = 0;
-bool audioMeterInitialized = false;
-bool clearFrameSent = true;
+// ----------------------------- ESP-NOW link --------------------------------
 
-// --------------------------- Wi-Fi LED Node Link ---------------------------
-
-struct RemoteLedNode {
-  uint32_t ipNetOrder = 0;
-  char ipText[16] = {};
-  uint8_t nodeId[6] = {};
-  uint32_t lastSeenMs = 0;
+struct LedNodeLink {
   bool online = false;
+  uint8_t mac[6] = {};
+  char macText[18] = {};
+  uint32_t lastSeenMs = 0;
+  node_protocol::NodeAnnouncePayload telemetry = {};
 };
 
 struct PendingLedCommand {
@@ -115,64 +114,59 @@ struct PendingLedCommand {
   node_protocol::LedCommandPayload payload = {};
 };
 
-RemoteLedNode ledNode;
+LedNodeLink ledNode;
 PendingLedCommand pendingLedCmd;
-uint16_t udpTxSequence = 0;
-uint32_t lastDiscoverMs = 0;
+uint16_t linkTxSequence = 0;
+uint32_t lastBeaconMs = 0;
+uint32_t lastFeaturesMs = 0;
+uint32_t lastFeatureSequence = 0;
+bool featuresIdleSent = true;
+uint16_t lastSyncSequence = 0;  // de-duplicates retried IR syncs
+bool haveSyncSequence = false;
 
-// ----------------------------- Small helpers -------------------------------
+// ----------------------------- Settings (NVS) ------------------------------
 
-float clamp01(float value) {
-  if (value < 0.0f) return 0.0f;
-  if (value > 1.0f) return 1.0f;
-  return value;
+bool validStoredControls(const ControlState &state) {
+  return strcmp(effectName(state.mode), "unknown") != 0 &&
+         isValidLightingSource(static_cast<uint8_t>(state.source)) &&
+         state.sensitivity >= 0.1f && state.sensitivity <= 3.0f &&
+         state.volume <= 127U && state.color <= 0xFFFFFFU;
 }
 
-uint32_t absolute32(int32_t value) {
-  if (value >= 0) return static_cast<uint32_t>(value);
-  return static_cast<uint32_t>(-(static_cast<int64_t>(value)));
+void loadControls() {
+  controlPrefsReady = controlPrefs.begin("pc-controls", false);
+  if (!controlPrefsReady) {
+    Serial.println(F("[settings] NVS unavailable; using defaults"));
+    return;
+  }
+  StoredControls stored;
+  if (controlPrefs.getBytesLength("state") == sizeof(stored) &&
+      controlPrefs.getBytes("state", &stored, sizeof(stored)) == sizeof(stored) &&
+      stored.version == STORED_CONTROLS_VERSION && validStoredControls(stored.state)) {
+    controls = stored.state;
+    Serial.println(F("[settings] restored saved lighting and speaker settings"));
+  }
+}
+
+void markControlsChanged() {
+  controlsDirty = true;
+  controlsChangedMs = millis();
+}
+
+void saveControlsIfDue() {
+  if (!controlsDirty || !controlPrefsReady ||
+      static_cast<uint32_t>(millis() - controlsChangedMs) < SETTINGS_SAVE_DELAY_MS)
+    return;
+  StoredControls stored;
+  memset(&stored, 0, sizeof(stored));
+  stored.version = STORED_CONTROLS_VERSION;
+  stored.state = controls;
+  if (controlPrefs.putBytes("state", &stored, sizeof(stored)) != sizeof(stored))
+    Serial.println(F("[settings] save failed"));
+  controlsDirty = false;
 }
 
 // ----------------------------- Audio capture -------------------------------
-
-RawAudioLevels analyzeMonoSamples(const int32_t *samples, size_t count,
-                                  int32_t &lowState, int32_t &midState,
-                                  uint32_t sequence, uint32_t timestampMs) {
-  RawAudioLevels result = {};
-  if (samples == nullptr || count == 0) return result;
-
-  uint64_t averageSum = 0;
-  uint64_t bassSum = 0;
-  uint64_t midSum = 0;
-  uint64_t trebleSum = 0;
-  uint32_t peak = 0;
-
-  for (size_t index = 0; index < count; ++index) {
-    const int32_t sample = samples[index];
-    lowState += (sample - lowState) / 64;
-    midState += (sample - midState) / 8;
-
-    const uint32_t magnitude = absolute32(sample);
-    const uint32_t bassMagnitude = absolute32(lowState);
-    const uint32_t midMagnitude = absolute32(midState - lowState);
-    const uint32_t trebleMagnitude = absolute32(sample - midState);
-
-    averageSum += magnitude;
-    bassSum += bassMagnitude;
-    midSum += midMagnitude;
-    trebleSum += trebleMagnitude;
-    if (magnitude > peak) peak = magnitude;
-  }
-
-  result.average = static_cast<uint32_t>(averageSum / count);
-  result.peak = peak;
-  result.bass = static_cast<uint32_t>(bassSum / count);
-  result.mid = static_cast<uint32_t>(midSum / count);
-  result.treble = static_cast<uint32_t>(trebleSum / count);
-  result.sequence = sequence;
-  result.timestampMs = timestampMs;
-  return result;
-}
 
 void onBluetoothAudio(const uint8_t *data, uint32_t length) {
   if (data == nullptr || length < 4U) return;
@@ -181,6 +175,7 @@ void onBluetoothAudio(const uint8_t *data, uint32_t length) {
   const size_t frameCount = length / (sizeof(int16_t) * 2U);
   if (frameCount == 0) return;
 
+  // Analyze a bounded, decimated mono copy so this callback never delays I2S.
   constexpr size_t MAX_ANALYSIS_FRAMES = 512;
   const size_t step = frameCount > MAX_ANALYSIS_FRAMES
                           ? (frameCount + MAX_ANALYSIS_FRAMES - 1U) / MAX_ANALYSIS_FRAMES
@@ -195,277 +190,203 @@ void onBluetoothAudio(const uint8_t *data, uint32_t length) {
     mono[monoCount++] = (left + right) / 2;
   }
 
-  static int32_t lowState = 0;
-  static int32_t midState = 0;
+  static BandAnalyzer analyzer;
   static uint32_t sequence = 0;
-  const uint32_t now = millis();
-  const RawAudioLevels levels =
-      analyzeMonoSamples(mono, monoCount, lowState, midState, ++sequence, now);
+  if (++sequence == 0) sequence = 1;
+  const RawAudioLevels levels = analyzer.analyze(mono, monoCount, sequence, millis());
 
   portENTER_CRITICAL(&audioMux);
   bluetoothLevels = levels;
   portEXIT_CRITICAL(&audioMux);
 }
 
-RawAudioLevels latestAudioLevels() {
-  RawAudioLevels bluetoothCopy;
+RawAudioLevels latestBluetoothLevels() {
+  RawAudioLevels copy;
   portENTER_CRITICAL(&audioMux);
-  bluetoothCopy = bluetoothLevels;
+  copy = bluetoothLevels;
   portEXIT_CRITICAL(&audioMux);
-
-  if (!hasFreshBluetoothAudio(millis(), bluetoothCopy.sequence, bluetoothCopy.timestampMs))
+  if (!hasFreshBluetoothAudio(millis(), copy.sequence, copy.timestampMs))
     return RawAudioLevels{};
-  return bluetoothCopy;
+  return copy;
 }
 
-void updateDisplayAudio() {
-  const RawAudioLevels raw = latestAudioLevels();
-  if (raw.sequence == 0U) {
-    displayAudio = {};
-    audioMeterInitialized = false;
-    lastAudioSequence = 0;
-    return;
-  }
-  displayAudio.active = true;
-  if (raw.sequence == lastAudioSequence) {
-    displayAudio.overall *= 0.92f;
-    displayAudio.bass *= 0.91f;
-    displayAudio.mid *= 0.91f;
-    displayAudio.treble *= 0.91f;
-    displayAudio.beat *= 0.72f;
-    return;
-  }
-
-  if (!audioMeterInitialized) {
-    audioDynamicRange = raw.average > 1U ? raw.average * 0.45f : 1.0f;
-    audioFastEnvelope = 0.0f;
-    audioSlowEnvelope = 0.0f;
-    displayAudio = {};
-    audioMeterInitialized = true;
-  }
-
-  lastAudioSequence = raw.sequence;
-  displayAudio.active = true;
-
-  const float signal = static_cast<float>(raw.average);
-  constexpr float minimumRange = 180.0f;
-  audioDynamicRange *= 0.992f;
-  if (audioDynamicRange < minimumRange) audioDynamicRange = minimumRange;
-  if (signal > audioDynamicRange) audioDynamicRange = signal;
-
-  const float target = clamp01((signal * controls.sensitivity) /
-                               (audioDynamicRange * 0.78f + 1.0f));
-  const float levelRate = target > displayAudio.overall ? 0.48f : 0.10f;
-  displayAudio.overall += (target - displayAudio.overall) * levelRate;
-
-  const float bandTotal =
-      static_cast<float>(raw.bass + raw.mid + raw.treble) + 1.0f;
-  const float bandRaw[3] = {static_cast<float>(raw.bass),
-                            static_cast<float>(raw.mid),
-                            static_cast<float>(raw.treble)};
-  float *bandOutput[3] = {&displayAudio.bass, &displayAudio.mid,
-                          &displayAudio.treble};
-  for (uint8_t band = 0; band < 3; ++band) {
-    const float relativeEnergy = bandRaw[band] / bandTotal;
-    const float bandTarget =
-        clamp01(target * (0.38f + relativeEnergy * 2.15f));
-    const float rate = bandTarget > *bandOutput[band] ? 0.55f : 0.14f;
-    *bandOutput[band] += (bandTarget - *bandOutput[band]) * rate;
-  }
-
-  audioFastEnvelope += (signal - audioFastEnvelope) * 0.38f;
-  audioSlowEnvelope += (signal - audioSlowEnvelope) * 0.035f;
-  displayAudio.beat *= 0.70f;
-
-  const uint32_t now = millis();
-  const bool transient = audioFastEnvelope > audioSlowEnvelope * 1.42f + 1.0f;
-  if (target > 0.22f && transient &&
-      static_cast<uint32_t>(now - lastBeatMs) > 130U) {
-    displayAudio.beat = 1.0f;
-    lastBeatMs = now;
-  }
-}
-
-// --------------------------- Wi-Fi Node Link -------------------------------
-
-void queueLedStatePush() {
-  pendingLedCmd.payload.lightsOn = controls.lightsOn;
-  pendingLedCmd.payload.brightness = controls.brightness;
-  pendingLedCmd.payload.mode = controls.mode;
-  pendingLedCmd.payload.color = controls.color;
-  pendingLedCmd.payload.sensitivityX100 =
-      node_protocol::encodeSensitivity(controls.sensitivity);
-  pendingLedCmd.sequence = ++udpTxSequence;
-  pendingLedCmd.retriesLeft = node_protocol::COMMAND_MAX_RETRIES;
-  pendingLedCmd.lastSentMs = 0;
-  pendingLedCmd.active = true;
-  clearFrameSent = false;
-}
-
-void sendLedCommandPacket() {
-  if (!ledNode.online || !node_udp::isOpen()) return;
-  uint8_t packet[node_protocol::MAX_PACKET_BYTES];
-  const size_t length = node_protocol::encodeLedCommand(
-      packet, sizeof(packet), pendingLedCmd.sequence, pendingLedCmd.payload);
-  if (length) {
-    node_udp::sendUnicast(ledNode.ipNetOrder, node_protocol::UDP_PORT, packet, length);
-    pendingLedCmd.lastSentMs = millis();
-    if (pendingLedCmd.retriesLeft > 0) --pendingLedCmd.retriesLeft;
-  }
-}
-
-void sendAckToNode(uint32_t ipNetOrder, uint16_t ackedSeq,
-                   node_protocol::PacketType ackedType) {
-  if (!node_udp::isOpen()) return;
-  node_protocol::AckPayload ack;
-  ack.ackedSequence = ackedSeq;
-  ack.ackedType = ackedType;
-  ack.status = 0;
-  uint8_t packet[node_protocol::MAX_PACKET_BYTES];
-  const size_t length = node_protocol::encodeAck(
-      packet, sizeof(packet), node_protocol::NodeType::Controller,
-      ++udpTxSequence, ack);
-  if (length) {
-    node_udp::sendUnicast(ipNetOrder, node_protocol::UDP_PORT, packet, length);
-  }
-}
-
-void streamAudioFrameToLedNode() {
-  if (!ledNode.online || !node_udp::isOpen()) return;
-  if (!controls.lightsOn || !node_protocol::isAudioEffectMode(controls.mode)) return;
-
-  node_protocol::LedFramePayload frame;
-  const bool active = audioEffects.render(controls.mode, controls.brightness,
-                                          displayAudio, frame);
-  if (!active) {
-    if (clearFrameSent) return;
-    clearFrameSent = true;
-  } else {
-    clearFrameSent = false;
-  }
-
-  uint8_t packet[node_protocol::MAX_PACKET_BYTES];
-  const size_t length = node_protocol::encodeLedFrame(
-      packet, sizeof(packet), ++udpTxSequence, frame);
-  if (length) {
-    node_udp::sendUnicast(ledNode.ipNetOrder, node_protocol::UDP_PORT, packet, length);
-  }
-}
+// --------------------------- ESP-NOW node link -----------------------------
 
 void updateStatusSnapshot();
 
-void serviceNodeLink() {
-  if (!tuner_wifi::connected()) {
-    if (node_udp::isOpen()) node_udp::close();
-    ledNode.online = false;
-    return;
+void queueLedStatePush(uint8_t commandFlags = node_protocol::COMMAND_FLAG_NONE) {
+  // Merge flags into a command that is still waiting for its acknowledgement.
+  const uint8_t previousFlags = pendingLedCmd.active ? pendingLedCmd.payload.commandFlags : 0;
+  pendingLedCmd.payload.state = node_protocol::lightStateFrom(controls);
+  pendingLedCmd.payload.commandFlags = static_cast<uint8_t>(previousFlags | commandFlags);
+  pendingLedCmd.sequence = ++linkTxSequence;
+  pendingLedCmd.retriesLeft = node_protocol::COMMAND_MAX_RETRIES;
+  pendingLedCmd.lastSentMs = 0;
+  pendingLedCmd.active = true;
+  featuresIdleSent = false;
+}
+
+void sendToLedNode(const uint8_t *packet, size_t length) {
+  if (length && ledNode.online) espnow_link::send(ledNode.mac, packet, length);
+}
+
+void sendAckToLedNode(const uint8_t mac[6], uint16_t ackedSequence,
+                      node_protocol::PacketType ackedType) {
+  node_protocol::AckPayload ack;
+  ack.ackedSequence = ackedSequence;
+  ack.ackedType = ackedType;
+  uint8_t packet[node_protocol::MAX_PACKET_BYTES];
+  const size_t length = node_protocol::encodeAck(
+      packet, sizeof(packet), node_protocol::NodeType::Controller, ++linkTxSequence, ack);
+  if (length) espnow_link::send(mac, packet, length);
+}
+
+void adoptLedState(const node_protocol::LightState &state, uint8_t syncFlags) {
+  node_protocol::applyLightState(controls, state, syncFlags);
+  ++controlRevision;
+  markControlsChanged();
+}
+
+void handleLinkPacket(const espnow_link::Packet &packet, uint32_t now) {
+  node_protocol::PacketHeader header;
+  if (!node_protocol::decodeHeader(packet.data, packet.length, header)) return;
+  if (header.nodeType != node_protocol::NodeType::LedMatrix) return;
+
+  if (header.type == node_protocol::PacketType::NodeAnnounce) {
+    node_protocol::NodeAnnouncePayload announce;
+    if (!node_protocol::decodeNodeAnnounce(packet.data, packet.length, announce)) return;
+    // A falling uptime means the LED board rebooted (e.g. a brownout) within the
+    // offline timeout: treat it as new so it receives the current settings.
+    const bool rebooted = ledNode.online && announce.uptimeSec < ledNode.telemetry.uptimeSec;
+    const bool newlyOnline =
+        !ledNode.online || rebooted || memcmp(ledNode.mac, packet.mac, 6) != 0;
+    if (newlyOnline) haveSyncSequence = false; // its sequence counter restarted
+    memcpy(ledNode.mac, packet.mac, 6);
+    espnow_link::formatMac(ledNode.mac, ledNode.macText);
+    ledNode.online = true;
+    ledNode.lastSeenMs = now;
+    ledNode.telemetry = announce;
+
+    if (header.flags & node_protocol::ANNOUNCE_FLAG_LOCAL_CHANGES) {
+      // IR changes made while the link was down win over the stored state.
+      adoptLedState(announce.state, node_protocol::SYNC_FLAG_ALL);
+      Serial.println(F("[link] adopted lighting changes made on the LED node"));
+      queueLedStatePush();
+    } else if (newlyOnline) {
+      queueLedStatePush(); // the Controller's settings are authoritative
+    }
+    if (newlyOnline)
+      Serial.printf("[link] LED node online: %s on channel %u\n", ledNode.macText,
+                    static_cast<unsigned>(espnow_link::channel()));
+  } else if (header.type == node_protocol::PacketType::Ack) {
+    node_protocol::AckPayload ack;
+    if (node_protocol::decodeAck(packet.data, packet.length, ack) &&
+        pendingLedCmd.active && ack.ackedSequence == pendingLedCmd.sequence) {
+      pendingLedCmd.active = false;
+    }
+    ledNode.lastSeenMs = now;
+  } else if (header.type == node_protocol::PacketType::LedStateSync) {
+    node_protocol::LedStateSyncPayload sync;
+    if (!node_protocol::decodeLedStateSync(packet.data, packet.length, sync)) return;
+    ledNode.lastSeenMs = now;
+    sendAckToLedNode(packet.mac, header.sequence, header.type);
+    if (haveSyncSequence && header.sequence == lastSyncSequence) return; // retry
+    lastSyncSequence = header.sequence;
+    haveSyncSequence = true;
+    adoptLedState(sync.state, sync.syncFlags);
+    Serial.printf("[link] IR sync: lights=%s effect=%s brightness=%u source=%s\n",
+                  controls.lightsOn ? "on" : "off", effectName(controls.mode),
+                  controls.brightness, sourceName(controls.source));
   }
-  if (!node_udp::isOpen()) {
-    if (!node_udp::open(node_protocol::UDP_PORT)) return;
-    Serial.printf("[node-link] UDP listening on port %u\n", node_protocol::UDP_PORT);
-    lastDiscoverMs = 0;
+}
+
+void sendAudioFeatures(uint32_t now) {
+  if (static_cast<uint32_t>(now - lastFeaturesMs) < node_protocol::FEATURES_INTERVAL_MS)
+    return;
+  lastFeaturesMs = now;
+  const bool wanted = ledNode.online && controls.lightsOn &&
+      node_protocol::isAudioEffectMode(controls.mode) &&
+      controls.source != LightingSource::Microphone;
+
+  const RawAudioLevels raw = latestBluetoothLevels();
+  node_protocol::AudioFeaturesPayload features;
+  if (wanted && raw.sequence != 0U) {
+    if (raw.sequence == lastFeatureSequence) return; // nothing new since last packet
+    lastFeatureSequence = raw.sequence;
+    features.featureFlags = node_protocol::FEATURE_FLAG_ACTIVE;
+    features.average = node_protocol::saturate16(raw.average);
+    features.peak = node_protocol::saturate16(raw.peak);
+    features.bass = node_protocol::saturate16(raw.bass);
+    features.mid = node_protocol::saturate16(raw.mid);
+    features.treble = node_protocol::saturate16(raw.treble);
+    features.sequence = raw.sequence;
+    featuresIdleSent = false;
+  } else {
+    // Tell the LED node once that Bluetooth music stopped (Auto -> microphone).
+    if (featuresIdleSent || !ledNode.online) return;
+    featuresIdleSent = true;
+  }
+  uint8_t packet[node_protocol::MAX_PACKET_BYTES];
+  sendToLedNode(packet, node_protocol::encodeAudioFeatures(
+      packet, sizeof(packet), ++linkTxSequence, features));
+}
+
+void serviceNodeLink() {
+  if (!espnow_link::started()) {
+    if (!tuner_wifi::driverStarted()) return;
+    if (!espnow_link::begin(8)) {
+      static uint32_t lastError = 0;
+      if (static_cast<uint32_t>(millis() - lastError) > 5000) {
+        lastError = millis();
+        Serial.println(F("[link] ESP-NOW could not start; retrying"));
+      }
+      return;
+    }
+    Serial.printf("[link] ESP-NOW ready on channel %u\n",
+                  static_cast<unsigned>(espnow_link::channel()));
+    lastBeaconMs = 0;
   }
 
   const uint32_t now = millis();
+  espnow_link::Packet packet;
+  for (int i = 0; i < 8 && espnow_link::receive(packet); ++i) handleLinkPacket(packet, now);
 
-  // Receive incoming packets from LED Node (and future companion nodes).
-  uint8_t buffer[node_protocol::MAX_PACKET_BYTES];
-  uint32_t senderIp = 0;
-  uint16_t senderPort = 0;
-  for (int i = 0; i < 8; ++i) {
-    const size_t len = node_udp::receive(buffer, sizeof(buffer), senderIp, senderPort);
-    if (!len) break;
-    (void)senderPort;
-
-    node_protocol::PacketHeader header;
-    if (!node_protocol::decodeHeader(buffer, len, header)) continue;
-
-    if (header.type == node_protocol::PacketType::NodeAnnounce &&
-        header.nodeType == node_protocol::NodeType::LedMatrix) {
-      node_protocol::NodeAnnouncePayload announce;
-      if (!node_protocol::decodeNodeAnnounce(buffer, len, announce)) continue;
-      const bool newlyDiscovered = !ledNode.online || ledNode.ipNetOrder != senderIp;
-      ledNode.ipNetOrder = senderIp;
-      node_udp::formatIpv4(senderIp, ledNode.ipText);
-      memcpy(ledNode.nodeId, announce.nodeId, 6);
-      ledNode.lastSeenMs = now;
-      ledNode.online = true;
-      if (newlyDiscovered) {
-        Serial.printf("[node-link] LED Node online at %s\n", ledNode.ipText);
-        // Push controller's authoritative state to newly connected LED node.
-        queueLedStatePush();
-        updateStatusSnapshot();
-      }
-    } else if (header.type == node_protocol::PacketType::Ack &&
-               header.nodeType == node_protocol::NodeType::LedMatrix) {
-      node_protocol::AckPayload ack;
-      if (node_protocol::decodeAck(buffer, len, ack) &&
-          pendingLedCmd.active && ack.ackedSequence == pendingLedCmd.sequence) {
-        pendingLedCmd.active = false;
-      }
-      ledNode.lastSeenMs = now;
-    } else if (header.type == node_protocol::PacketType::LedStateSync &&
-               header.nodeType == node_protocol::NodeType::LedMatrix) {
-      node_protocol::LedStateSyncPayload sync;
-      if (!node_protocol::decodeLedStateSync(buffer, len, sync)) continue;
-      ledNode.ipNetOrder = senderIp;
-      node_udp::formatIpv4(senderIp, ledNode.ipText);
-      ledNode.lastSeenMs = now;
-      ledNode.online = true;
-
-      // Apply IR-originated state updates from the LED board so Web/BLE stay in sync.
-      if (sync.syncFlags & node_protocol::SYNC_FLAG_POWER)
-        controls.lightsOn = sync.lightsOn;
-      if (sync.syncFlags & node_protocol::SYNC_FLAG_BRIGHTNESS)
-        controls.brightness = sync.brightness;
-      if (sync.syncFlags & node_protocol::SYNC_FLAG_MODE)
-        controls.mode = sync.mode;
-      if (sync.syncFlags & node_protocol::SYNC_FLAG_COLOR)
-        controls.color = sync.color;
-      if (sync.syncFlags & node_protocol::SYNC_FLAG_SENSITIVITY)
-        controls.sensitivity = node_protocol::decodeSensitivity(sync.sensitivityX100);
-
-      clearFrameSent = false;
-      ++controlRevision;
-      sendAckToNode(senderIp, header.sequence, header.type);
-      updateStatusSnapshot();
-      Serial.printf("[node-link] IR sync from LED Node: lights=%s mode=%s bri=%u sens=%.2f\n",
-                    controls.lightsOn ? "on" : "off", effectName(controls.mode),
-                    controls.brightness, controls.sensitivity);
-    }
-  }
-
-  // Mark LED node offline if no packets heard within timeout.
   if (ledNode.online &&
       static_cast<uint32_t>(now - ledNode.lastSeenMs) > node_protocol::NODE_OFFLINE_TIMEOUT_MS) {
     ledNode.online = false;
-    Serial.println(F("[node-link] LED Node offline (timeout)"));
-    updateStatusSnapshot();
+    pendingLedCmd.active = false;
+    Serial.println(F("[link] LED node offline (timeout)"));
   }
 
-  // Broadcast discovery when LED node is not yet known.
-  if (!ledNode.online &&
-      (lastDiscoverMs == 0 ||
-       static_cast<uint32_t>(now - lastDiscoverMs) >= node_protocol::ANNOUNCE_INTERVAL_MS)) {
-    uint8_t packet[node_protocol::MAX_PACKET_BYTES];
-    const size_t length = node_protocol::encodeDiscover(
-        packet, sizeof(packet), node_protocol::NodeType::Controller, ++udpTxSequence);
-    if (length) node_udp::sendBroadcast(node_protocol::UDP_PORT, packet, length);
-    lastDiscoverMs = now;
+  if (lastBeaconMs == 0 ||
+      static_cast<uint32_t>(now - lastBeaconMs) >= node_protocol::BEACON_INTERVAL_MS) {
+    lastBeaconMs = now;
+    node_protocol::BeaconPayload beacon;
+    beacon.channel = espnow_link::channel();
+    beacon.uptimeSec = now / 1000U;
+    uint8_t buffer[node_protocol::MAX_PACKET_BYTES];
+    const size_t length = beacon.channel
+        ? node_protocol::encodeBeacon(buffer, sizeof(buffer), ++linkTxSequence, beacon)
+        : 0;
+    if (length) espnow_link::broadcast(buffer, length);
   }
 
-  // Send or retry pending state command to LED node.
-  if (pendingLedCmd.active && ledNode.online) {
-    if (pendingLedCmd.lastSentMs == 0 ||
-        static_cast<uint32_t>(now - pendingLedCmd.lastSentMs) >=
-            node_protocol::COMMAND_RETRY_INTERVAL_MS) {
-      if (pendingLedCmd.retriesLeft > 0) {
-        sendLedCommandPacket();
-      } else {
-        pendingLedCmd.active = false;
-      }
+  if (pendingLedCmd.active && ledNode.online &&
+      (pendingLedCmd.lastSentMs == 0 ||
+       static_cast<uint32_t>(now - pendingLedCmd.lastSentMs) >=
+           node_protocol::COMMAND_RETRY_INTERVAL_MS)) {
+    if (pendingLedCmd.retriesLeft == 0) {
+      pendingLedCmd.active = false;
+    } else {
+      uint8_t buffer[node_protocol::MAX_PACKET_BYTES];
+      sendToLedNode(buffer, node_protocol::encodeLedCommand(
+          buffer, sizeof(buffer), pendingLedCmd.sequence, pendingLedCmd.payload));
+      pendingLedCmd.lastSentMs = now;
+      --pendingLedCmd.retriesLeft;
     }
   }
+
+  sendAudioFeatures(now);
 }
 
 // ----------------------------- BLE & Web controls --------------------------
@@ -478,13 +399,19 @@ void updateStatusSnapshot() {
   status.playbackAvailable = bluetoothConnected.load() &&
       bluetoothTransportAvailable.load() && transportTaskReady;
   status.speakerReady = speakerReady;
-  status.bluetoothPcmActive = displayAudio.active;
+  status.bluetoothPcmActive = latestBluetoothLevels().sequence != 0U;
+  status.linkReady = espnow_link::started();
+  status.linkChannel = status.linkReady ? espnow_link::channel() : 0;
   status.ledNodeConnected = ledNode.online;
-  strlcpy(status.ledNodeIp, ledNode.ipText, sizeof(status.ledNodeIp));
-  status.level = displayAudio.overall;
-  status.bass = displayAudio.bass;
-  status.mid = displayAudio.mid;
-  status.treble = displayAudio.treble;
+  strlcpy(status.ledNodeMac, ledNode.macText, sizeof(status.ledNodeMac));
+  if (ledNode.online) {
+    status.ledActiveAudio = static_cast<uint8_t>(ledNode.telemetry.activeAudio);
+    status.micStatus = static_cast<uint8_t>(ledNode.telemetry.micStatus);
+    status.level = ledNode.telemetry.level / 255.0f;
+    status.bass = ledNode.telemetry.bass / 255.0f;
+    status.mid = ledNode.telemetry.mid / 255.0f;
+    status.treble = ledNode.telemetry.treble / 255.0f;
+  }
   status.uptime = millis();
   status.freeHeap = ESP.getFreeHeap();
   status.revision = controlRevision;
@@ -514,20 +441,15 @@ ControlResult executeControl(const ControlCommand &command, bool remoteVolume = 
   if (!result.ok) return result;
   if (remoteVolume) controls.muted = false;
 
-  if ((result.actions & ACTION_LIGHTS) || command.kind == CommandKind::Sensitivity) {
-    queueLedStatePush();
+  if ((result.actions & (ACTION_LIGHTS | ACTION_CALIBRATE)) ||
+      command.kind == CommandKind::Sensitivity || command.kind == CommandKind::Source) {
+    queueLedStatePush((result.actions & ACTION_CALIBRATE)
+                          ? node_protocol::COMMAND_FLAG_CALIBRATE
+                          : node_protocol::COMMAND_FLAG_NONE);
   }
   if ((result.actions & ACTION_VOLUME) && !remoteVolume)
     a2dpSink.set_volume(controls.muted ? 0 : controls.volume);
   if (result.actions & ACTION_DOWNMIX) a2dpSink.set_mono_downmix(controls.mono);
-  if (result.actions & ACTION_CALIBRATE) {
-    audioMeterInitialized = false;
-    lastAudioSequence = 0;
-    audioFastEnvelope = audioSlowEnvelope = 0;
-    displayAudio = {};
-    audioEffects.reset();
-    clearFrameSent = false;
-  }
   if ((result.actions & ACTION_WIFI_RECONNECT) && !requestWifiReconnect()) {
     result.ok = false;
     result.message = "Wi-Fi service is unavailable; check private configuration and Serial Monitor";
@@ -539,7 +461,12 @@ ControlResult executeControl(const ControlCommand &command, bool remoteVolume = 
       result.message = "playback queue is full; retry";
     }
   }
-  if (result.ok && !isReadOnlyCommand(command.kind)) ++controlRevision;
+  if (result.ok && !isReadOnlyCommand(command.kind)) {
+    ++controlRevision;
+    if (command.kind != CommandKind::Audio && command.kind != CommandKind::Calibrate &&
+        command.kind != CommandKind::WifiReconnect)
+      markControlsChanged();
+  }
   updateStatusSnapshot();
   return result;
 }
@@ -556,12 +483,13 @@ void sendBleText(const char *format, ...) {
 
 void sendBleWifiStatus() {
   const WifiStatus wifi = readWifiStatus();
-  sendBleText("wifi %s; ssid %s; ip %s; signal %d dBm; led-node %s (%s); setup %s\n",
+  sendBleText("wifi %s; ssid %s; ip %s; signal %d dBm; setup %s; "
+      "led-node %s (%s) channel %u\n",
       !wifi.serviceReady ? "unavailable" : wifi.connected ? "connected" : "disconnected",
       *wifi.ssid ? wifi.ssid : "not-configured", *wifi.ip ? wifi.ip : "none",
-      wifi.rssi, ledNode.online ? "online" : "offline",
-      *ledNode.ipText ? ledNode.ipText : "none",
-      wifi.setupAp ? "on" : "off");
+      wifi.rssi, wifi.setupAp ? "on" : "off", ledNode.online ? "online" : "offline",
+      *ledNode.macText ? ledNode.macText : "none",
+      static_cast<unsigned>(espnow_link::started() ? espnow_link::channel() : 0));
 }
 
 void sendBleError(const char *message) {
@@ -591,18 +519,20 @@ void processControlQueue() {
     } else if (queued.origin == CommandOrigin::Bluetooth) {
       if (queued.command.kind == CommandKind::Status) {
         sendBleText("lights %s; brightness %u; effect %s; color #%06lX; "
-          "sensitivity %.2f; source %s\n",
+          "sensitivity %.2f; source %s; lighting-input %s; mic %s\n",
           controls.lightsOn ? "on" : "off", controls.brightness, effectName(controls.mode),
           static_cast<unsigned long>(controls.color), controls.sensitivity,
-          sourceName(controls.source));
-        sendBleText("volume %u; mute %s; downmix %s; bluetooth %s; playback %s; "
+          sourceName(controls.source),
+          ledNode.online ? node_protocol::activeAudioName(ledNode.telemetry.activeAudio) : "unknown",
+          ledNode.online ? node_protocol::micStatusName(ledNode.telemetry.micStatus) : "unknown");
+        sendBleText("volume %u; mute %s; output %s; bluetooth %s; playback %s; "
           "transport %s; PCM %s; speaker %s; revision %lu\n",
           controls.volume, controls.muted ? "on" : "off",
           controls.mono ? "mono" : "stereo",
           bluetoothConnected.load() ? "connected" : "disconnected",
           bluetoothPlaying.load() ? "playing" : "paused",
           bluetoothTransportAvailable.load() ? "ready" : "unavailable",
-          displayAudio.active ? "active" : "idle",
+          latestBluetoothLevels().sequence ? "active" : "idle",
           speakerReady ? "ready" : "unavailable",
           static_cast<unsigned long>(controlRevision));
         sendBleWifiStatus();
@@ -687,6 +617,8 @@ void onRemoteVolume(int volume) {
 void setupAudio() {
   AudioToolsLogger.begin(Serial, AudioToolsLogLevel::Warning);
 
+  // Standard Philips I2S, 16-bit stereo: left slot -> left amplifier,
+  // right slot -> right amplifier (selected by each MAX98357A's SD pin).
   auto speakerConfig = speakerOutput.defaultConfig(TX_MODE);
   speakerConfig.sample_rate = 44100;
   speakerConfig.channels = 2;
@@ -701,7 +633,7 @@ void setupAudio() {
 
   speakerReady = speakerOutput.begin(speakerConfig);
   if (!speakerReady) {
-    Serial.println(F("ERROR: could not start MAX98357A I2S output"));
+    Serial.println(F("ERROR: could not start the MAX98357A I2S output"));
   }
 
   logRuntimeMemory("after speaker I2S driver");
@@ -711,13 +643,13 @@ void setupAudio() {
   }
   logRuntimeMemory("after Bluetooth controller");
   a2dpSink.set_default_bt_mode(ESP_BT_MODE_BTDM);
-  a2dpSink.set_mono_downmix(true);
+  a2dpSink.set_mono_downmix(controls.mono);
   a2dpSink.set_stream_reader(onBluetoothAudio, true);
   a2dpSink.set_on_connection_state_changed(onAudioConnection);
   a2dpSink.set_on_audio_state_changed_post(onPlaybackState);
   a2dpSink.set_avrc_connection_state_callback(onTransportConnection);
   a2dpSink.set_avrc_rn_volumechange(onRemoteVolume);
-  a2dpSink.set_volume(controls.volume);
+  a2dpSink.set_volume(controls.muted ? 0 : controls.volume);
   a2dpSink.set_auto_reconnect(true);
   a2dpSink.start(BLUETOOTH_NAME);
   logRuntimeMemory("after A2DP stack");
@@ -729,7 +661,7 @@ void setup() {
   Serial.begin(115200);
   delay(100);
   installRuntimeDiagnostics();
-  Serial.println(F("OTL PC Tuner Controller startup: dual-esp32-wifi-1"));
+  Serial.printf("OTL PC Tuner Controller startup: %s\n", FIRMWARE_MARKER);
   logRuntimeMemory("boot");
 
   controlQueue = xQueueCreate(runtime_resources::CONTROL_QUEUE_DEPTH, sizeof(QueuedControl));
@@ -742,7 +674,7 @@ void setup() {
   }
   logRuntimeMemory("after control queues");
 
-  audioEffects.seed(static_cast<uint32_t>(micros()));
+  loadControls();
   setupAudio();
   if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED &&
       esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED) {
@@ -755,10 +687,11 @@ void setup() {
     Serial.println(F("ERROR: Bluetooth playback task could not start"));
   }
   updateStatusSnapshot();
-  setupWebControl();
+  setupWebControl(); // starts Wi-Fi; ESP-NOW follows once the radio runs
 
   firmwareReady = true;
-  Serial.println(F("Controller ready: A2DP + BLE + Web + Wi-Fi UDP NodeLink (no LEDs/IR on this board)."));
+  Serial.printf("Controller ready: stereo %s, A2DP + BLE + Web + ESP-NOW link.\n",
+                controls.mono ? "downmixed to mono" : "L/R");
 }
 
 void loop() {
@@ -767,12 +700,11 @@ void loop() {
   processControlQueue();
   checkBleInput();
   serviceNodeLink();
+  saveControlsIfDue();
 
-  static uint32_t lastFrameTick = 0;
-  if (static_cast<uint32_t>(millis() - lastFrameTick) >= 30U) {
-    lastFrameTick = millis();
-    updateDisplayAudio();
-    streamAudioFrameToLedNode();
+  static uint32_t lastStatus = 0;
+  if (static_cast<uint32_t>(millis() - lastStatus) >= 100U) {
+    lastStatus = millis();
     updateStatusSnapshot();
   }
 
@@ -781,6 +713,12 @@ void loop() {
       runtime_resources::MEMORY_LOG_INTERVAL_MS) {
     lastMemoryLog = millis();
     logRuntimeMemory("running");
+    if (espnow_link::started())
+      Serial.printf("[link] channel=%u led=%s dropped=%lu send-failures=%lu\n",
+                    static_cast<unsigned>(espnow_link::channel()),
+                    ledNode.online ? "online" : "offline",
+                    static_cast<unsigned long>(espnow_link::droppedPackets()),
+                    static_cast<unsigned long>(espnow_link::sendFailures()));
   }
 
   delay(1);

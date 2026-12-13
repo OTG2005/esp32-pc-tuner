@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-HEADER = ROOT / "sketch_may4a" / "LocalConfig.h"
+HEADER = ROOT / "controller_node" / "LocalConfig.h"
 ACCESS = ROOT / "private" / "access.txt"
 
 
