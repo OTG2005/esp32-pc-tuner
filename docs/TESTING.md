@@ -1,7 +1,7 @@
 # Dual-ESP32 build: testing and release gate
 
 **Branch:** `dual-esp32-wifi`
-**Firmware marker:** `dual-esp32-espnow-2` (printed at boot by both boards)
+**Firmware marker:** `dual-esp32-udp-3` (printed at boot by both boards)
 
 This is a test candidate. It is not an approved `main` release.
 
@@ -37,7 +37,7 @@ Power off before changing any wiring. Record your results here.
 ### Power and boot
 - [ ] Measure the supply at the matrix input under full rainbow: at least 4.75 V.
 - [ ] Both boards cold-boot from the shared 5 V supply with everything connected. Neither resets, and the Serial Monitor shows no `ALLOCATION FAILED`.
-- [ ] Both boards print the `dual-esp32-espnow-2` marker.
+- [ ] Both boards print the `dual-esp32-udp-3` marker.
 
 ### Stereo audio (Board 1)
 - [ ] The left amplifier's `SD` reads above 1.4 V; the right amplifier's `SD` reads 0.77–1.4 V.
@@ -52,10 +52,13 @@ Power off before changing any wiring. Record your results here.
 - [ ] Saved credentials survive a reboot. The hotspot returns about 30 s after the router fails.
 - [ ] `http://pc-tuner.local`: every button works; Status shows `LED node=online`.
 
-### ESP-NOW link
-- [ ] The LED board finds the controller within about 5 s of both booting.
-- [ ] Reboot the router onto a different channel: the LED board re-links (`[link] controller … found on channel N`).
-- [ ] With the router off (Board 1 in setup-hotspot mode, channel 6), the link still works.
+### Board link (UDP over the router)
+- [ ] The LED board's setup hotspot `PC-Tuner-LED-XXXX` accepts the router details and closes after it connects.
+- [ ] The LED board finds the controller within about 5 s of both being on the router (`[link] controller found at <IP>`).
+- [ ] Power-cycle the LED board: the web status goes `offline`, then `online` again without touching the main board, and the current settings are re-applied.
+- [ ] While the LED board is off, a lighting button answers "LED board not connected: setting saved…", and the web page, Bluetooth and BLE keep working.
+- [ ] Reboot the router: both boards reconnect by themselves, and the link comes back without a reset.
+- [ ] 30 minutes of normal use: no `[link] LED node offline` messages while both boards are on the network.
 - [ ] Power off Board 1: the LED board keeps its effect, and IR still works. Change the color by IR, then power Board 1 on again: the web status shows the IR color, so the change was adopted.
 
 ### Lighting inputs (Board 2)

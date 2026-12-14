@@ -102,7 +102,7 @@ esp_err_t status(httpd_req_t *req) {
       "ESP32 PC Tuner (Controller)\nlights=%s brightness=%u color=#%06lX effect=%s\n"
       "sensitivity=%.2f source=%s volume=%u mute=%s output=%s\n"
       "BT audio=%s playback=%s PCM=%s speaker=%s\n"
-      "LED node=%s MAC=%s link=%s channel=%u lighting-input=%s mic=%s\n"
+      "LED node=%s IP=%s link=%s channel=%u lighting-input=%s mic=%s\n"
       "level=%.2f bass=%.2f mid=%.2f treble=%.2f\n"
       "Wi-Fi=%s SSID=%s IP=%s RSSI=%d setup=%s\nheap=%lu uptime=%lus revision=%lu\n",
       state.controls.lightsOn ? "on" : "off", state.controls.brightness,
@@ -112,8 +112,8 @@ esp_err_t status(httpd_req_t *req) {
       state.bluetoothConnected ? "connected" : "off", state.bluetoothPlaying ? "playing" : "paused",
       state.bluetoothPcmActive ? "active" : "idle", state.speakerReady ? "ready" : "off",
       state.ledNodeConnected ? "online" : "offline",
-      *state.ledNodeMac ? state.ledNodeMac : "none",
-      state.linkReady ? "esp-now" : "starting", static_cast<unsigned>(state.linkChannel),
+      *state.ledNodeIp ? state.ledNodeIp : "none",
+      state.linkReady ? "udp" : "off", static_cast<unsigned>(state.linkChannel),
       node_protocol::activeAudioName(static_cast<node_protocol::ActiveAudio>(state.ledActiveAudio)),
       node_protocol::micStatusName(static_cast<node_protocol::MicStatus>(state.micStatus)),
       state.level, state.bass, state.mid, state.treble,
@@ -142,7 +142,9 @@ esp_err_t command(httpd_req_t *req) {
             return ESP_FAIL;
         return httpd_resp_send_chunk(req, nullptr, 0);
       }
-      return text(req, reply.message, reply.ok ? "200 OK" : "409 Conflict");
+      // 503: saved, but the LED board is unreachable right now (still retrying).
+      return text(req, reply.message,
+                  !reply.ok ? "409 Conflict" : reply.deferred ? "503 Service Unavailable" : "200 OK");
     }
   }
   return text(req, "No acknowledgement; refresh status.", "504 Gateway Timeout");

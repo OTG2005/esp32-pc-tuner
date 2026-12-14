@@ -12,13 +12,14 @@
     - Renders every lighting effect locally, including the four music effects
       (sparkle, pulse, wave, spectrum).
     - Music effects follow the selected lighting input:
-        bluetooth  - audio features streamed by the main ESP32 over ESP-NOW
+        bluetooth  - audio features streamed by the main ESP32 over Wi-Fi UDP
         microphone - the INMP441 on this board (room sound)
         auto       - Bluetooth while music plays, otherwise the microphone
       The speakers are on the main ESP32; this board never outputs audio.
-    - ESP-NOW link to the main ESP32: no router or Wi-Fi password needed. The
-      board scans channels until it hears the controller's beacon, then locks
-      on and follows it if the router changes channel.
+    - Wi-Fi UDP link to the main ESP32 through the same 2.4 GHz router. Router
+      details come from this board's own open setup hotspot
+      (PC-Tuner-LED-XXXX, http://192.168.4.1) or a private LocalConfig.h, and
+      are saved in NVS. Status page: http://pc-tuner-led.local/api/status
     - IR remote: applies changes immediately and syncs them to the controller
       so the web page and BLE status stay correct.
     - Keeps working on its own (IR + microphone effects) if the main ESP32 is
@@ -30,7 +31,6 @@
 #include <Adafruit_NeoPixel.h>
 #include <IRremote.hpp>
 #include <Preferences.h>
-#include <WiFi.h>
 #include <driver/i2s.h>
 #include <esp_wifi.h>
 #include <math.h>
@@ -39,10 +39,12 @@
 #include "AudioAnalysis.h"
 #include "AudioEffects.h"
 #include "ControlProtocol.h"
-#include "EspNowLink.h"
+#include "LedWebSetup.h"
 #include "IrControl.h"
 #include "NodeProtocol.h"
+#include "NodeUdp.h"
 #include "RuntimeResources.h"
+#include "TunerWiFi.h"
 
 // ------------------------------- Hardware ---------------------------------
 
@@ -57,6 +59,10 @@ constexpr int MIC_WS_PIN = 32;
 constexpr int MIC_SD_PIN = 35;
 constexpr uint32_t MIC_SAMPLE_RATE = 22050;
 constexpr size_t MIC_FRAMES = 256; // ~11.6 ms per block
+// Mean absolute deviation (24-bit units) above which a block is treated as
+// floating-pin noise: about -12 dBFS, i.e. ~108 dB SPL sustained on an INMP441.
+constexpr uint32_t MIC_GARBAGE_DEVIATION = 2000000;
+constexpr uint16_t MIC_STATUS_WINDOW_BLOCKS = 86; // ~1 s
 
 constexpr uint8_t MATRIX_WIDTH = node_protocol::MATRIX_WIDTH;
 constexpr uint8_t MATRIX_HEIGHT = node_protocol::MATRIX_HEIGHT;
@@ -73,7 +79,7 @@ constexpr uint32_t MATRIX_CURRENT_LIMIT_MA = 2500;
 constexpr uint32_t LED_CHANNEL_MA = 20; // per color channel at full duty
 constexpr uint32_t LED_IDLE_MA = 1;     // per pixel, LEDs off
 
-constexpr char FIRMWARE_MARKER[] = "dual-esp32-espnow-2";
+constexpr char FIRMWARE_MARKER[] = "dual-esp32-udp-3";
 constexpr uint32_t AUDIO_FRAME_MS = 30;
 constexpr uint32_t SETTINGS_SAVE_DELAY_MS = 3000;
 
@@ -99,22 +105,23 @@ bool localChangesPending = false;
 struct StoredLedSettings {
   uint8_t version;
   node_protocol::LightState state;
-  uint8_t channel;
   bool localChangesPending;
 };
-constexpr uint8_t STORED_LED_VERSION = 2;
+constexpr uint8_t STORED_LED_VERSION = 3;
 
 Preferences ledPrefs;
 bool ledPrefsReady = false;
 bool settingsDirty = false;
 uint32_t settingsChangedMs = 0;
-uint8_t savedChannel = 1;
 
 // ------------------------------- Audio input -------------------------------
 
 portMUX_TYPE micMux = portMUX_INITIALIZER_UNLOCKED;
 RawAudioLevels micLevels = {};
 volatile node_protocol::MicStatus micStatus = node_protocol::MicStatus::NotStarted;
+// Last block statistics per I2S slot, for the status log (diagnostics).
+volatile uint32_t micSlotDeviation[2] = {0, 0};
+volatile uint32_t micSlotActivity[2] = {0, 0};
 bool micStarted = false;
 
 RawAudioLevels bluetoothLevels = {}; // from controller AudioFeatures packets
@@ -122,14 +129,11 @@ AudioMeter audioMeter;
 AudioEffectRenderer audioEffects;
 node_protocol::ActiveAudio activeAudio = node_protocol::ActiveAudio::None;
 
-// ----------------------------- ESP-NOW link --------------------------------
+// ------------------------------ Board link ---------------------------------
 
-uint8_t controllerMac[6] = {};
+uint32_t controllerIp = 0; // network byte order
 bool controllerLinked = false;
 uint32_t lastControllerMs = 0;
-uint8_t scanChannel = 1;
-uint32_t lastHopMs = 0;
-uint32_t lastAnnounceMs = 0;
 uint16_t linkTxSequence = 0;
 uint16_t lastCommandSequence = 0;
 bool haveCommandSequence = false;
@@ -164,9 +168,6 @@ void loadSettings() {
       !isValidLightingSource(stored.state.source))
     return;
   node_protocol::applyLightState(controls, stored.state, node_protocol::SYNC_FLAG_ALL);
-  if (stored.channel >= node_protocol::MIN_CHANNEL &&
-      stored.channel <= node_protocol::MAX_CHANNEL)
-    savedChannel = stored.channel;
   localChangesPending = stored.localChangesPending;
   Serial.println(F("[settings] restored lighting settings"));
 }
@@ -179,7 +180,6 @@ void saveSettingsIfDue() {
   memset(&stored, 0, sizeof(stored));
   stored.version = STORED_LED_VERSION;
   stored.state = node_protocol::lightStateFrom(controls);
-  stored.channel = controllerLinked ? espnow_link::channel() : savedChannel;
   stored.localChangesPending = localChangesPending;
   ledPrefs.putBytes("state", &stored, sizeof(stored));
   settingsDirty = false;
@@ -362,7 +362,11 @@ void microphoneTask(void *) {
   uint32_t sequence = 0;
   uint8_t slot = 0;          // 0 = left (L/R to GND), 1 = right
   uint8_t otherWins = 0;
-  uint16_t silentBlocks = 0;
+  // Plausibility over ~1 s windows: a floating data pin (no microphone) reads
+  // as near-full-scale random noise, which no real room sound sustains.
+  uint16_t windowBlocks = 0;
+  uint16_t garbageBlocks = 0;
+  uint16_t constantBlocks = 0;
 
   for (;;) {
     size_t bytesRead = 0;
@@ -373,18 +377,40 @@ void microphoneTask(void *) {
     }
     const size_t frames = bytesRead / (sizeof(int32_t) * 2U);
 
-    // The unused slot is tri-stated by the mic and reads (nearly) constant,
-    // so sample-to-sample activity identifies the slot the mic talks in.
+    // Per slot: sample-to-sample activity and mean absolute deviation (24-bit).
     uint64_t activity[2] = {0, 0};
-    for (size_t i = 1; i < frames; ++i) {
+    int64_t sum[2] = {0, 0};
+    for (size_t i = 0; i < frames; ++i) {
       for (uint8_t s = 0; s < 2; ++s) {
         const int32_t a = raw[i * 2U + s] >> 8;
-        const int32_t b = raw[(i - 1U) * 2U + s] >> 8;
-        activity[s] += static_cast<uint64_t>(a > b ? a - b : b - a);
+        sum[s] += a;
+        if (i) {
+          const int32_t b = raw[(i - 1U) * 2U + s] >> 8;
+          activity[s] += static_cast<uint64_t>(a > b ? a - b : b - a);
+        }
       }
     }
+    uint32_t deviation[2] = {0, 0};
+    for (uint8_t s = 0; s < 2; ++s) {
+      const int32_t mean = static_cast<int32_t>(sum[s] / static_cast<int64_t>(frames));
+      uint64_t total = 0;
+      for (size_t i = 0; i < frames; ++i) {
+        const int32_t d = (raw[i * 2U + s] >> 8) - mean;
+        total += static_cast<uint64_t>(d >= 0 ? d : -d);
+      }
+      deviation[s] = static_cast<uint32_t>(total / frames);
+    }
+    micSlotDeviation[0] = deviation[0];
+    micSlotDeviation[1] = deviation[1];
+    micSlotActivity[0] = static_cast<uint32_t>(activity[0] / frames);
+    micSlotActivity[1] = static_cast<uint32_t>(activity[1] / frames);
+
+    // The unused slot is tri-stated by the mic and reads (nearly) constant,
+    // so activity identifies the slot the mic talks in; never pick a slot
+    // that only carries floating-pin garbage.
     const uint8_t other = static_cast<uint8_t>(slot ^ 1U);
-    if (activity[other] > activity[slot] * 4U + 64U) {
+    if (activity[other] > activity[slot] * 4U + 64U &&
+        deviation[other] < MIC_GARBAGE_DEVIATION) {
       if (++otherWins >= 10) {
         slot = other;
         otherWins = 0;
@@ -402,14 +428,18 @@ void microphoneTask(void *) {
     if (++sequence == 0) sequence = 1;
     const RawAudioLevels levels = analyzer.analyze(mono, frames, sequence, millis());
 
-    const bool silent = activity[0] == 0 && activity[1] == 0;
-    silentBlocks = silent ? static_cast<uint16_t>(silentBlocks < 1000 ? silentBlocks + 1 : 1000) : 0;
+    if (deviation[slot] >= MIC_GARBAGE_DEVIATION) ++garbageBlocks;
+    if (activity[slot] < frames * 2U) ++constantBlocks; // line never changes
+    if (++windowBlocks >= MIC_STATUS_WINDOW_BLOCKS) {
+      micStatus = garbageBlocks * 2U > windowBlocks ? node_protocol::MicStatus::Absent
+                : constantBlocks * 2U > windowBlocks ? node_protocol::MicStatus::Silent
+                                                     : node_protocol::MicStatus::Ok;
+      windowBlocks = garbageBlocks = constantBlocks = 0;
+    }
 
     portENTER_CRITICAL(&micMux);
     micLevels = levels;
     portEXIT_CRITICAL(&micMux);
-    micStatus = silentBlocks > 90 ? node_protocol::MicStatus::Silent
-                                  : node_protocol::MicStatus::Ok;
   }
 }
 
@@ -489,14 +519,25 @@ void updateLights(uint32_t now) {
   }
 }
 
-// --------------------------- ESP-NOW node link -----------------------------
+// ------------------------------ Board link (UDP) ---------------------------
 
+uint32_t lastAnnounceMs = 0;
+uint32_t linkPacketsReceived = 0;
+
+bool sendPacket(uint32_t ip, const uint8_t *packet, size_t length) {
+  if (!length || !node_udp::isOpen()) return false;
+  if (!ip) return node_udp::sendBroadcast(node_protocol::UDP_PORT, packet, length);
+  return node_udp::sendUnicast(ip, node_protocol::UDP_PORT, packet, length);
+}
+
+// Heartbeat + telemetry. Broadcast until the controller's address is known.
 void sendAnnounce(uint32_t now) {
-  if (!controllerLinked) return;
   node_protocol::NodeAnnouncePayload payload;
-  esp_wifi_get_mac(WIFI_IF_STA, payload.nodeId);
+  tuner_wifi::stationMac(payload.nodeId);
   payload.state = node_protocol::lightStateFrom(controls);
-  payload.channel = espnow_link::channel();
+  uint8_t primary = 0;
+  wifi_second_chan_t secondary = WIFI_SECOND_CHAN_NONE;
+  if (esp_wifi_get_channel(&primary, &secondary) == ESP_OK) payload.channel = primary;
   payload.activeAudio = activeAudio;
   payload.micStatus = micStarted ? micStatus : node_protocol::MicStatus::NotStarted;
   const DisplayAudioLevels &levels = audioMeter.levels();
@@ -507,79 +548,74 @@ void sendAnnounce(uint32_t now) {
   payload.uptimeSec = now / 1000U;
 
   uint8_t packet[node_protocol::MAX_PACKET_BYTES];
-  const size_t length = node_protocol::encodeNodeAnnounce(
+  sendPacket(controllerLinked ? controllerIp : 0, packet, node_protocol::encodeNodeAnnounce(
       packet, sizeof(packet), node_protocol::NodeType::LedMatrix,
       localChangesPending ? node_protocol::ANNOUNCE_FLAG_LOCAL_CHANGES : 0,
-      ++linkTxSequence, payload);
-  if (length) espnow_link::send(controllerMac, packet, length);
+      ++linkTxSequence, payload));
   lastAnnounceMs = now;
 }
 
-void sendAck(const uint8_t mac[6], uint16_t ackedSequence,
-             node_protocol::PacketType ackedType) {
+void sendAck(uint32_t ip, uint16_t ackedSequence, node_protocol::PacketType ackedType) {
   node_protocol::AckPayload ack;
   ack.ackedSequence = ackedSequence;
   ack.ackedType = ackedType;
   uint8_t packet[node_protocol::MAX_PACKET_BYTES];
-  const size_t length = node_protocol::encodeAck(
-      packet, sizeof(packet), node_protocol::NodeType::LedMatrix, ++linkTxSequence, ack);
-  if (length) espnow_link::send(mac, packet, length);
+  sendPacket(ip, packet, node_protocol::encodeAck(
+      packet, sizeof(packet), node_protocol::NodeType::LedMatrix, ++linkTxSequence, ack));
 }
 
 void queueStateSyncToController(uint8_t syncFlags) {
   const uint8_t previous = pendingSync.active ? pendingSync.payload.syncFlags : 0;
   pendingSync.payload.state = node_protocol::lightStateFrom(controls);
   pendingSync.payload.syncFlags = static_cast<uint8_t>(previous | syncFlags);
-  pendingSync.sequence = ++linkTxSequence;
+  if (++linkTxSequence == 0) linkTxSequence = 1;
+  pendingSync.sequence = linkTxSequence;
   pendingSync.retriesLeft = node_protocol::COMMAND_MAX_RETRIES;
   pendingSync.lastSentMs = 0;
   pendingSync.active = true;
 }
 
-void linkToController(const uint8_t mac[6], uint32_t now) {
-  const bool changed = !controllerLinked || memcmp(controllerMac, mac, 6) != 0;
-  memcpy(controllerMac, mac, 6);
+void linkToController(uint32_t ip, uint32_t now) {
   lastControllerMs = now;
-  if (!changed) return;
+  if (controllerLinked && controllerIp == ip) return;
   controllerLinked = true;
+  controllerIp = ip;
   haveCommandSequence = false;
-  if (espnow_link::channel() != savedChannel) {
-    savedChannel = espnow_link::channel();
-    markSettingsChanged();
-  }
-  char text[18];
-  espnow_link::formatMac(mac, text);
-  Serial.printf("[link] controller %s found on channel %u\n", text,
-                static_cast<unsigned>(espnow_link::channel()));
-  sendAnnounce(now);
+  char text[16];
+  node_udp::formatIpv4(ip, text);
+  Serial.printf("[link] controller found at %s\n", text);
+  sendAnnounce(now); // tell it about this node right away
 }
 
-void handleLinkPacket(const espnow_link::Packet &packet, uint32_t now) {
+void handleLinkPacket(const uint8_t *data, size_t length, uint32_t senderIp, uint32_t now) {
   node_protocol::PacketHeader header;
-  if (!node_protocol::decodeHeader(packet.data, packet.length, header)) return;
+  if (!node_protocol::decodeHeader(data, length, header)) return;
   if (header.nodeType != node_protocol::NodeType::Controller) return;
   // Once linked, ignore other controllers (e.g. a second PC Tuner nearby).
-  if (controllerLinked && memcmp(controllerMac, packet.mac, 6) != 0 &&
+  if (controllerLinked && senderIp != controllerIp &&
       static_cast<uint32_t>(now - lastControllerMs) < node_protocol::CONTROLLER_LOST_TIMEOUT_MS)
     return;
+  ++linkPacketsReceived;
 
   switch (header.type) {
     case node_protocol::PacketType::Beacon: {
       node_protocol::BeaconPayload beacon;
-      if (!node_protocol::decodeBeacon(packet.data, packet.length, beacon)) return;
-      // Frames can leak into adjacent channels; trust the beacon's channel.
-      if (beacon.channel != espnow_link::channel()) espnow_link::setChannel(beacon.channel);
-      // Controller rebooted: its sequence numbers restart, so forget the last one.
-      if (beacon.uptimeSec < lastControllerUptimeSec) haveCommandSequence = false;
+      if (!node_protocol::decodeBeacon(data, length, beacon)) return;
+      // Controller rebooted: its sequence numbers restart, so forget the last
+      // one and introduce this node again.
+      if (beacon.uptimeSec < lastControllerUptimeSec) {
+        haveCommandSequence = false;
+        lastAnnounceMs = 0;
+      }
       lastControllerUptimeSec = beacon.uptimeSec;
-      linkToController(packet.mac, now);
+      linkToController(senderIp, now);
       break;
     }
     case node_protocol::PacketType::LedCommand: {
       node_protocol::LedCommandPayload command;
-      if (!node_protocol::decodeLedCommand(packet.data, packet.length, command)) return;
-      linkToController(packet.mac, now);
-      sendAck(packet.mac, header.sequence, header.type);
+      if (!node_protocol::decodeLedCommand(data, length, command)) return;
+      linkToController(senderIp, now);
+      sendAck(senderIp, header.sequence, header.type);
       if (haveCommandSequence && header.sequence == lastCommandSequence) return; // retry
       lastCommandSequence = header.sequence;
       haveCommandSequence = true;
@@ -588,6 +624,7 @@ void handleLinkPacket(const espnow_link::Packet &packet, uint32_t now) {
         audioMeter.reset();
         audioEffects.reset();
       }
+      if (localChangesPending) markSettingsChanged();
       localChangesPending = false;
       applyLocalLightState();
       markSettingsChanged();
@@ -595,11 +632,11 @@ void handleLinkPacket(const espnow_link::Packet &packet, uint32_t now) {
     }
     case node_protocol::PacketType::AudioFeatures: {
       node_protocol::AudioFeaturesPayload features;
-      if (!node_protocol::decodeAudioFeatures(packet.data, packet.length, features)) return;
+      if (!node_protocol::decodeAudioFeatures(data, length, features)) return;
       lastControllerMs = now;
       if (!(features.featureFlags & node_protocol::FEATURE_FLAG_ACTIVE)) {
         bluetoothLevels = RawAudioLevels{};
-        return;
+        break;
       }
       bluetoothLevels.average = features.average;
       bluetoothLevels.peak = features.peak;
@@ -612,7 +649,7 @@ void handleLinkPacket(const espnow_link::Packet &packet, uint32_t now) {
     }
     case node_protocol::PacketType::Ack: {
       node_protocol::AckPayload ack;
-      if (node_protocol::decodeAck(packet.data, packet.length, ack) &&
+      if (node_protocol::decodeAck(data, length, ack) &&
           pendingSync.active && ack.ackedSequence == pendingSync.sequence)
         pendingSync.active = false;
       lastControllerMs = now;
@@ -624,66 +661,65 @@ void handleLinkPacket(const espnow_link::Packet &packet, uint32_t now) {
 }
 
 void serviceNodeLink() {
-  if (!espnow_link::started()) return;
   const uint32_t now = millis();
+  if (!tuner_wifi::connected()) {
+    if (node_udp::isOpen()) {
+      node_udp::close();
+      Serial.println(F("[link] paused: router not connected (lights keep running)"));
+    }
+    if (controllerLinked) {
+      controllerLinked = false;
+      bluetoothLevels = RawAudioLevels{};
+    }
+    return;
+  }
+  if (!node_udp::isOpen()) {
+    if (!node_udp::open(node_protocol::UDP_PORT)) return;
+    Serial.printf("[link] UDP port %u open; looking for the controller\n",
+                  static_cast<unsigned>(node_protocol::UDP_PORT));
+    lastAnnounceMs = 0;
+  }
 
-  espnow_link::Packet packet;
-  for (int i = 0; i < 12 && espnow_link::receive(packet); ++i) handleLinkPacket(packet, now);
+  uint8_t buffer[node_protocol::MAX_PACKET_BYTES];
+  uint32_t senderIp = 0;
+  uint16_t senderPort = 0;
+  for (int i = 0; i < 16; ++i) {
+    const size_t length = node_udp::receive(buffer, sizeof(buffer), senderIp, senderPort);
+    if (!length) break;
+    handleLinkPacket(buffer, length, senderIp, now);
+  }
 
   if (controllerLinked &&
       static_cast<uint32_t>(now - lastControllerMs) > node_protocol::CONTROLLER_LOST_TIMEOUT_MS) {
     controllerLinked = false;
     bluetoothLevels = RawAudioLevels{};
-    pendingSync.active = false;
-    scanChannel = espnow_link::channel();
-    lastHopMs = now;
-    Serial.println(F("[link] controller lost; scanning Wi-Fi channels"));
-  }
-
-  if (!controllerLinked) {
-    // Scan 1..13 until a beacon arrives, starting from the last good channel.
-    if (static_cast<uint32_t>(now - lastHopMs) >= node_protocol::CHANNEL_DWELL_MS) {
-      lastHopMs = now;
-      scanChannel = scanChannel >= node_protocol::MAX_CHANNEL
-                        ? node_protocol::MIN_CHANNEL
-                        : static_cast<uint8_t>(scanChannel + 1U);
-      espnow_link::setChannel(scanChannel);
+    if (pendingSync.active) {
+      pendingSync.active = false;
+      localChangesPending = true; // delivered with the next announce
+      markSettingsChanged();
     }
-    return;
+    Serial.println(F("[link] controller lost; announcing until it answers"));
   }
 
-  if (static_cast<uint32_t>(now - lastAnnounceMs) >= node_protocol::ANNOUNCE_INTERVAL_MS)
+  if (lastAnnounceMs == 0 ||
+      static_cast<uint32_t>(now - lastAnnounceMs) >= node_protocol::ANNOUNCE_INTERVAL_MS)
     sendAnnounce(now);
 
-  if (pendingSync.active &&
+  if (controllerLinked && pendingSync.active &&
       (pendingSync.lastSentMs == 0 ||
        static_cast<uint32_t>(now - pendingSync.lastSentMs) >=
            node_protocol::COMMAND_RETRY_INTERVAL_MS)) {
     if (pendingSync.retriesLeft == 0) {
       pendingSync.active = false;
       localChangesPending = true; // the next announce carries the change
+      markSettingsChanged();
     } else {
-      uint8_t buffer[node_protocol::MAX_PACKET_BYTES];
-      const size_t length = node_protocol::encodeLedStateSync(
-          buffer, sizeof(buffer), pendingSync.sequence, pendingSync.payload);
-      if (length) espnow_link::send(controllerMac, buffer, length);
+      sendPacket(controllerIp, buffer, node_protocol::encodeLedStateSync(
+          buffer, sizeof(buffer), pendingSync.sequence, pendingSync.payload));
       pendingSync.lastSentMs = now;
       --pendingSync.retriesLeft;
     }
   }
-}
-
-bool setupRadio() {
-  WiFi.persistent(false);
-  if (!WiFi.mode(WIFI_STA)) return false;
-  WiFi.setAutoReconnect(false);
-  WiFi.disconnect(false, false); // never join a router; ESP-NOW only
-  esp_wifi_set_ps(WIFI_PS_NONE);  // lowest latency; no Bluetooth on this board
-  if (!espnow_link::begin(16)) return false;
-  scanChannel = savedChannel;
-  espnow_link::setChannel(scanChannel);
-  lastHopMs = millis();
-  return true;
 }
 
 // ------------------------------ IR controls --------------------------------
@@ -746,14 +782,11 @@ void setup() {
   Serial.println(micStarted ? F("[mic] INMP441 capture started (I2S0 RX, 22.05 kHz)")
                             : F("[mic] ERROR: microphone I2S could not start"));
 
-  if (setupRadio()) {
-    Serial.printf("[link] ESP-NOW ready; searching for the controller from channel %u\n",
-                  static_cast<unsigned>(scanChannel));
-  } else {
-    Serial.println(F("[link] ERROR: ESP-NOW could not start; running stand-alone"));
-  }
+  // Router connection + open setup hotspot (PC-Tuner-LED-XXXX) when needed.
+  setupLedWebSetup();
 
-  Serial.println(F("LED node ready: 8x8 matrix (GPIO 4), IR (GPIO 34), INMP441 mic, ESP-NOW."));
+  Serial.println(F("LED node ready: 8x8 matrix (GPIO 4), IR (GPIO 34), INMP441 mic, "
+                   "Wi-Fi UDP link."));
 }
 
 void loop() {
@@ -767,15 +800,22 @@ void loop() {
   if (static_cast<uint32_t>(now - lastStatusLog) >= runtime_resources::MEMORY_LOG_INTERVAL_MS) {
     lastStatusLog = now;
     logRuntimeMemory("running");
-    Serial.printf("[status] controller=%s channel=%u input=%s mic=%s level=%.2f "
-                  "noise-floor=%.0f dropped=%lu\n",
+    const LedWifiStatus wifi = readLedWifiStatus();
+    Serial.printf("[status] wifi=%s ip=%s rssi=%d setup=%s controller=%s rx=%lu\n",
+                  wifi.connected ? "connected" : "off", *wifi.ip ? wifi.ip : "none",
+                  wifi.rssi, wifi.setupAp ? "open" : "off",
                   controllerLinked ? "linked" : "searching",
-                  static_cast<unsigned>(espnow_link::channel()),
+                  static_cast<unsigned long>(linkPacketsReceived));
+    Serial.printf("[status] input=%s mic=%s level=%.2f "
+                  "noise-floor=%.0f mic-dev L/R=%lu/%lu mic-act L/R=%lu/%lu\n",
                   node_protocol::activeAudioName(activeAudio),
                   node_protocol::micStatusName(micStarted ? micStatus
                                                          : node_protocol::MicStatus::NotStarted),
                   audioMeter.levels().overall, audioMeter.noiseFloor(),
-                  static_cast<unsigned long>(espnow_link::droppedPackets()));
+                  static_cast<unsigned long>(micSlotDeviation[0]),
+                  static_cast<unsigned long>(micSlotDeviation[1]),
+                  static_cast<unsigned long>(micSlotActivity[0]),
+                  static_cast<unsigned long>(micSlotActivity[1]));
   }
 
   delay(1);

@@ -153,6 +153,7 @@ const char *micStatusName(MicStatus status) {
     case MicStatus::NotStarted: return "not-started";
     case MicStatus::Ok: return "ok";
     case MicStatus::Silent: return "silent";
+    case MicStatus::Absent: return "not-connected";
   }
   return "unknown";
 }
@@ -218,7 +219,7 @@ bool decodeNodeAnnounce(const uint8_t *buffer, size_t length,
                         NodeAnnouncePayload &payload) {
   const uint8_t *p = payloadOf(buffer, length, PacketType::NodeAnnounce,
                                ANNOUNCE_PAYLOAD_BYTES);
-  if (!p || p[16] > 2U || p[17] > 2U) return false;
+  if (!p || p[16] > 2U || p[17] > 3U) return false;
   NodeAnnouncePayload decoded;
   if (!getLightState(p + 6, decoded.state)) return false;
   memcpy(decoded.nodeId, p, 6);

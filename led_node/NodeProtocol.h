@@ -1,6 +1,6 @@
 #pragma once
 
-// Portable ESP-NOW packet protocol shared by the Controller (main ESP32),
+// Portable UDP packet protocol shared by the Controller (main ESP32),
 // the LED Node, future companion nodes (PC power / sensors) and the native
 // C++ unit tests. Packets are transport-independent byte buffers.
 #include "ControlProtocol.h"
@@ -16,31 +16,36 @@ constexpr uint16_t PIXEL_COUNT = MATRIX_WIDTH * MATRIX_HEIGHT;
 constexpr size_t FRAME_RGB_BYTES = PIXEL_COUNT * 3U;
 
 constexpr size_t HEADER_BYTES = 12;
-// Every packet is far below the 250-byte ESP-NOW limit; the link layer drops
-// anything larger than this, which also bounds its receive queue.
+// Every packet is small; receivers drop anything larger than this.
 constexpr size_t MAX_PACKET_BYTES = 64;
 
-// Controller beacon: tells the LED node which Wi-Fi channel and MAC to use.
-// Frequent enough that a scanning LED node hears one during a single dwell.
-constexpr uint32_t BEACON_INTERVAL_MS = 250;
-// LED node heartbeat + telemetry to the Controller.
+// Transport: UDP over the home router (both boards join the same 2.4 GHz
+// Wi-Fi). ESP-NOW was tried and dropped: on hardware, ESP-NOW transmits from
+// the controller (A2DP + BLE + Wi-Fi station) jammed its Wi-Fi transmit path
+// within seconds, while ordinary router traffic stayed healthy. The router
+// also buffers frames for the controller's power-saving radio, which
+// ESP-NOW cannot do.
+constexpr uint16_t UDP_PORT = 4210;
+
+// Controller broadcast "I am here" (lets the LED node learn its IP).
+constexpr uint32_t BEACON_INTERVAL_MS = 2000;
+// LED node heartbeat + telemetry (broadcast until the controller is known).
 constexpr uint32_t ANNOUNCE_INTERVAL_MS = 1000;
 // Controller marks the LED node offline after this much silence.
-constexpr uint32_t NODE_OFFLINE_TIMEOUT_MS = 6000;
-// LED node starts scanning channels after this much controller silence.
-constexpr uint32_t CONTROLLER_LOST_TIMEOUT_MS = 3000;
-// LED node dwell time on each channel while scanning (1..13): a full sweep
-// takes about 4 s; the last good channel is tried first.
-constexpr uint32_t CHANNEL_DWELL_MS = 300;
+constexpr uint32_t NODE_OFFLINE_TIMEOUT_MS = 5000;
+// LED node forgets the controller's address after this much silence.
+constexpr uint32_t CONTROLLER_LOST_TIMEOUT_MS = 7000;
+// Bluetooth audio features: Controller -> LED node, about 33 per second.
+constexpr uint32_t FEATURES_INTERVAL_MS = 30;
+// Reliable commands / IR syncs: resent until acknowledged. Replies to the
+// controller can wait up to one router DTIM interval (~100-300 ms).
+constexpr uint32_t COMMAND_RETRY_INTERVAL_MS = 300;
+constexpr uint8_t COMMAND_MAX_RETRIES = 10;
+// Beacon channel field: informational (the router decides the channel).
 constexpr uint8_t MIN_CHANNEL = 1;
 constexpr uint8_t MAX_CHANNEL = 13;
-// Bluetooth audio features: Controller -> LED node, about 40 per second.
-constexpr uint32_t FEATURES_INTERVAL_MS = 25;
 // LED node treats Bluetooth features older than this as "music stopped".
 constexpr uint32_t FEATURES_TIMEOUT_MS = 400;
-// Reliable commands/syncs are retried until acknowledged (~1.2 s total).
-constexpr uint32_t COMMAND_RETRY_INTERVAL_MS = 150;
-constexpr uint8_t COMMAND_MAX_RETRIES = 8;
 
 enum class NodeType : uint8_t {
   Controller = 0,
@@ -64,7 +69,8 @@ enum class ActiveAudio : uint8_t { None = 0, Bluetooth = 1, Microphone = 2 };
 enum class MicStatus : uint8_t {
   NotStarted = 0, // I2S driver failed or the node is still booting
   Ok = 1,         // samples are arriving and contain signal
-  Silent = 2      // samples arrive but are all zero: check wiring/L-R pin
+  Silent = 2,     // samples arrive but are all zero: check wiring/L-R pin
+  Absent = 3      // data line floats (random bits): no microphone connected
 };
 
 enum SyncFlags : uint8_t {

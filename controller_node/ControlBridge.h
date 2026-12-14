@@ -12,6 +12,7 @@ struct QueuedControl {
 struct CommandReply {
   uint32_t id;
   bool ok;
+  bool deferred; // saved, but the LED board is offline (applied on reconnect)
   CommandKind kind;
   char message[256];
 };
@@ -22,11 +23,11 @@ struct DeviceStatus {
   bool playbackAvailable = false;
   bool speakerReady = false;
   bool bluetoothPcmActive = false;
-  // ESP-NOW link to the LED board and its latest telemetry.
+  // UDP link to the LED board and its latest telemetry.
   bool linkReady = false;
   uint8_t linkChannel = 0;
   bool ledNodeConnected = false;
-  char ledNodeMac[18] = {};
+  char ledNodeIp[16] = {};
   uint8_t ledActiveAudio = 0; // node_protocol::ActiveAudio
   uint8_t micStatus = 0;      // node_protocol::MicStatus
   float level = 0;

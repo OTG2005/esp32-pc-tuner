@@ -5,9 +5,9 @@ PC Tuner is a desk speaker and light built from two ESP32 boards.
 - **Board 1, the main ESP32 (`controller_node/`).** It receives music over Bluetooth and plays it in **stereo** through two MAX98357A amplifiers. It also hosts the Wi-Fi web control page, provides BLE controls, and manages the system.
 - **Board 2, the LED ESP32 (`led_node/`).** It drives the 8×8 RGB matrix and the IR remote receiver. Its **INMP441 microphone** lets the lights react to sound in the room as well as to Bluetooth music.
 
-The boards talk to each other directly over **ESP-NOW**, so only the main board needs your Wi-Fi details. The LED board finds the main board by itself and keeps working even when the router is down.
+Both boards join your **2.4 GHz home Wi-Fi** and talk to each other over **UDP through the router**. They find each other automatically, with no IP addresses to configure. If the link drops, both boards keep working: the main board keeps playing music and serving the web page, and the LED board keeps its lights, IR remote and microphone effects. Lighting changes made meanwhile are applied as soon as the boards reconnect.
 
-> **Status: compile-tested, not yet hardware-tested.** Both sketches compile without warnings on Arduino-ESP32 core 2.0.10, and the native and web test suites pass. Nothing in this version has been run on real hardware yet. Work through [docs/TESTING.md](docs/TESTING.md) on your boards before relying on it. `main` stays unchanged until you approve this build.
+> **Status: under hardware test.** Both sketches compile without warnings on Arduino-ESP32 core 2.0.10, and the native and web test suites pass. The main board has been run on real hardware with the UDP link (web page and offline handling verified). The full two-board link still has to be checked once the LED board has its Wi-Fi details. Work through [docs/TESTING.md](docs/TESTING.md) before relying on it. `main` stays unchanged until you approve this build.
 
 ---
 
@@ -50,7 +50,7 @@ The boards talk to each other directly over **ESP-NOW**, so only the main board 
 - **Three lighting inputs for the music effects**:
   | Input | Behavior |
   |---|---|
-  | `bluetooth` | Reacts to the Bluetooth music on the speakers. The main ESP32 measures the decoded audio and streams its levels at about 40 Hz over ESP-NOW. |
+  | `bluetooth` | Reacts to the Bluetooth music on the speakers. The main ESP32 measures the decoded audio and streams its levels about 33 times a second over Wi-Fi. |
   | `microphone` | Reacts to sound in the room through the INMP441 on the LED board: voice, instruments, a TV or another speaker. |
   | `auto` *(default)* | Uses Bluetooth while music plays and switches to the microphone when the music stops. |
 - Adaptive gain, beat detection and bass/mid/treble estimation, shared by both inputs.
@@ -64,12 +64,12 @@ The boards talk to each other directly over **ESP-NOW**, so only the main board 
 - **Settings persist** across reboots on both boards (NVS).
 
 ### Networking
-- Wi-Fi provisioning through an open setup hotspot `PC-Tuner-Setup-XXXX` at `http://192.168.4.1`, which closes once the router connects.
-- Router credentials stored in NVS, automatic retries, and mDNS (`pc-tuner.local`).
-- **ESP-NOW board link**:
-  - Needs no router: the LED board needs no Wi-Fi setup.
-  - The LED board follows the main board's channel automatically.
-  - Commands are acknowledged and retried.
+- Each board has its own open setup hotspot for entering your router details at `http://192.168.4.1`: `PC-Tuner-Setup-XXXX` (main board) and `PC-Tuner-LED-XXXX` (LED board). Each hotspot closes once its board reaches the router.
+- Router credentials stored in NVS, automatic retries, and mDNS (`pc-tuner.local`, `pc-tuner-led.local`).
+- **Board link over the router (UDP port 4210)**:
+  - Automatic discovery: the main board broadcasts every 2 s, and the LED board announces itself every second.
+  - Lighting commands and IR changes are acknowledged and retried.
+  - If the LED board is unreachable, commands still work and are saved. The web page answers *"LED board not connected: setting saved and will be applied when it reconnects"* (HTTP 503), and the change is sent when the LED board returns. No reset is needed.
 - Optional HTTPS remote access through a home `cloudflared` connector protected by an email gate. See [docs/WEB_AND_INTERNET.md](docs/WEB_AND_INTERNET.md).
 
 ---
@@ -86,9 +86,9 @@ The boards talk to each other directly over **ESP-NOW**, so only the main board 
  │      └─► band analyzer (bass/mid/treble/level)                               │
  │ Web server · Wi-Fi STA/setup AP · BLE UART · settings (NVS)                   │
  └───────────────┬──────────────────────────────────────────────────────────────┘
-                 │ ESP-NOW (on the router's Wi-Fi channel, no router needed)
-                 │  ▸ beacon 4×/s (channel + MAC)   ▸ lighting commands (ACK + retry)
-                 │  ▸ Bluetooth audio levels ~40 Hz ◂ heartbeat + telemetry 1×/s
+                 │ Wi-Fi UDP through the home router (port 4210)
+                 │  ▸ discovery broadcast every 2 s ▸ lighting commands (ACK + retry)
+                 │  ▸ Bluetooth audio levels ~33 Hz ◂ heartbeat + telemetry 1×/s
                  ▼                                  ◂ IR changes (ACK + retry)
  ┌─────────────────────── Board 2: LED ESP32 (30-pin) ──────────────────────────┐
  │ INMP441 mic ─► I2S0 RX (SCK 33, WS 32, SD 35) ─► DC block ─► band analyzer   │
@@ -98,9 +98,12 @@ The boards talk to each other directly over **ESP-NOW**, so only the main board 
 ```
 
 - **Speakers live on the main board only.** The LED board never outputs sound. The microphone is only a lighting input.
-- **Why ESP-NOW?** The LED board doesn't need router credentials. Packets go directly from board to board with low latency, and the link keeps working if the router is down. The main board's radio is also handling Bluetooth audio, so it sends only small level packets (27 bytes, 40 per second) rather than whole video frames.
-- **Channel following.** ESP-NOW only works when both boards are on the same Wi-Fi channel, which is set by your router (or by the setup hotspot, channel 6). The main board broadcasts a beacon four times a second. If the LED board hears nothing for 3 s, it scans channels 1–13 (about 4 s per sweep, starting with the last good channel) and locks on again.
-- **Offline behavior.** If the main board is off, the LED board keeps running its saved effect, the IR remote and microphone effects. IR changes made while offline are sent to the main board when it comes back.
+- **Why the router and not ESP-NOW?** This version first used ESP-NOW, a direct board-to-board radio link. On the real hardware, the main board runs Bluetooth audio, BLE and Wi-Fi on one radio, and sending ESP-NOW jammed its Wi-Fi transmitter within seconds. The web page then froze, and the LED link only came back after a reset. Ordinary router traffic stayed healthy in the same tests. The router also holds packets for the main board while its radio naps between beacons, which Bluetooth forces it to do.
+- **Small packets.** The main board sends only audio levels (27 bytes, about 33 per second, and only while Bluetooth music drives a music effect) instead of whole video frames. The LED board draws the effects itself.
+- **Offline behavior.**
+  - If the LED board is unreachable, the main board keeps working, keeps trying, and says so in every lighting reply.
+  - If the main board is off, the LED board keeps running its saved effect, the IR remote and the microphone effects.
+  - IR changes made while offline are sent to the main board when it comes back.
 
 ---
 
@@ -218,7 +221,7 @@ These are engineering estimates, not measurements.
 | Load | Typical | Worst case | Notes |
 |---|---:|---:|---|
 | Board 1 (A2DP + BLE + Wi-Fi) | 0.15–0.25 A | 0.5 A peaks | Radio transmit bursts |
-| Board 2 (ESP-NOW + I2S + RMT) | 0.10–0.15 A | 0.4 A peaks | Wi-Fi power save is off for low latency |
+| Board 2 (Wi-Fi + I2S + RMT) | 0.10–0.15 A | 0.4 A peaks | Wi-Fi power save is off for low latency |
 | 2 × MAX98357A + 4 Ω speakers | 0.2–0.6 A | 1.3 A (2 × ~0.65 A at full power) | Loud bass peaks |
 | 8×8 WS2812B matrix | 0.3–1.5 A | **2.5 A (firmware limit)**; 3.84 A theoretical at full white | Limit set by `MATRIX_CURRENT_LIMIT_MA` |
 | INMP441 + IR receiver | < 0.01 A | 0.01 A | |
@@ -235,7 +238,7 @@ A **5 V, 8 A** supply leaves at least 30 % headroom even if the current limit is
 | Volume | 0–127 (AVRCP absolute volume) |
 | Microphone capture | INMP441, I2S, 22.05 kHz, 24-bit samples in 32-bit slots, both slots read, active slot auto-detected |
 | Lighting frame rate | About 33 fps for music effects; 25–55 fps for animations |
-| Board link | ESP-NOW (Wi-Fi channel 1–13), protocol v2, at most 38-byte packets; audio levels at about 40 Hz; beacon 4 Hz; heartbeat 1 Hz; lost after 3 s and re-scanned in about 4 s |
+| Board link | UDP over the home router (port 4210), protocol v2, at most 38-byte packets; audio levels about 33 Hz; discovery broadcast every 2 s; heartbeat 1 Hz; LED board offline after 5 s of silence; commands retried every 300 ms until acknowledged |
 | Lighting input switch | Bluetooth counts as stopped after 400 ms without audio levels, then `auto` switches to the microphone |
 | Wi-Fi | 2.4 GHz 802.11 b/g/n, WPA2 / open; setup AP on channel 6 |
 | Web | HTTP port 80, about 2 KB gzipped page, no login, no polling |
@@ -257,7 +260,7 @@ A **5 V, 8 A** supply leaves at least 30 % headroom even if the current limit is
 | Adafruit NeoPixel | 1.15.5 | Board 2 |
 | IRremote | 4.7.1 | Board 2 |
 
-Wi-Fi, ESP-NOW, BLE, HTTP, mDNS, Preferences and I2S come with the ESP32 core.
+Wi-Fi, UDP sockets, BLE, HTTP, mDNS, Preferences and I2S come with the ESP32 core.
 
 **Board settings for both boards** (Tools menu):
 
@@ -272,18 +275,19 @@ Wi-Fi, ESP-NOW, BLE, HTTP, mDNS, Preferences and I2S come with the ESP32 core.
 
 ## First start
 
-1. **(Optional) bootstrap Wi-Fi.** Run `python tools/configure_local.py`. It creates the private, git-ignored `controller_node/LocalConfig.h`. Otherwise use the setup hotspot in step 4.
+1. **(Optional) bootstrap Wi-Fi.** Run `python tools/configure_local.py`. It creates the private, git-ignored `controller_node/LocalConfig.h`; copy it to `led_node/LocalConfig.h` too, so both boards join the router on their own. Otherwise use the setup hotspots in steps 4 and 5.
 2. **Flash Board 1.** Open `controller_node/controller_node.ino`, select the 38-pin board's COM port, and upload. Open Serial Monitor at **115200** baud.
-3. **Flash Board 2.** Open `led_node/led_node.ino`, select the 30-pin board's port, and upload. The LED board needs **no Wi-Fi setup**.
+3. **Flash Board 2.** Open `led_node/led_node.ino`, select the 30-pin board's port, and upload.
 4. **Connect Board 1 to your router.** On a phone, join the open hotspot **`PC-Tuner-Setup-XXXX`** (ignore any "no internet" warning). Open **http://192.168.4.1** and enter your **2.4 GHz** router name and password, then select **Connect router**. Once it connects, the hotspot closes. The page is then at **http://pc-tuner.local**, or at the IP printed in Serial Monitor.
-5. **Watch the link come up.** Within a few seconds, the LED board's Serial Monitor shows `[link] controller … found on channel N`, and the web page's **Status** shows `LED node=online`.
-6. **Pair the speaker.** On your phone or PC, pair **`OTL PC Tuner`** and play music.
+5. **Connect Board 2 to the same router.** Join the open hotspot **`PC-Tuner-LED-XXXX`**, open **http://192.168.4.1**, and enter the **same** router name and password. Once it connects, that hotspot closes too. Its status page is at **http://pc-tuner-led.local/api/status**.
+6. **Watch the link come up.** Within a few seconds, the LED board's Serial Monitor shows `[link] controller found at <IP>`, and the main page's **Status** shows `LED node=online IP=…`.
+7. **Pair the speaker.** On your phone or PC, pair **`OTL PC Tuner`** and play music.
 7. Select a music effect (**Spectrum**, for example) and an input (**Auto**, **Bluetooth** or **Microphone**).
 
 ## Using PC Tuner
 
 ### Web page
-Sections: Wi-Fi setup, Lights, Colors, Effects, **Audio lighting** (Auto / Bluetooth / Microphone, sensitivity, calibrate), **Speaker** (playback, volume, mute, Stereo (L/R) / Mono (both)), and Device (status, Wi-Fi, help, reset, free-text command). Status reports the active lighting input, the microphone state, the LED board's MAC and the ESP-NOW channel.
+Sections: Wi-Fi setup, Lights, Colors, Effects, **Audio lighting** (Auto / Bluetooth / Microphone, sensitivity, calibrate), **Speaker** (playback, volume, mute, Stereo (L/R) / Mono (both)), and Device (status, Wi-Fi, help, reset, free-text command). Status reports the active lighting input, the microphone state, and the LED board's link state and IP address. Lighting buttons answer *"LED board not connected…"* while the LED board is unreachable; the change is saved and applied when it returns.
 
 ### BLE and text commands
 Connect a BLE UART app (for example nRF Connect or Serial Bluetooth Terminal in BLE mode) to **`OTL PC Tuner BLE`**. Send one command per line, ending each with a line break.
@@ -315,12 +319,12 @@ All 41 buttons work as before: power, brightness, colors, effects, and 1H–4H f
 |---|---|---|
 | Speaker I2S pins | `controller_node/controller_node.ino`: `SPEAKER_BCLK_PIN`, `SPEAKER_WS_PIN`, `SPEAKER_DATA_PIN` | 26 / 25 / 22 |
 | Bluetooth names | `BLUETOOTH_NAME`, `BLE_CONTROL_NAME` | `OTL PC Tuner`, `OTL PC Tuner BLE` |
-| Bootstrap Wi-Fi / setup SSID | `controller_node/LocalConfig.h` (private; generated by `tools/configure_local.py`) | empty / `PC-Tuner-Setup` |
+| Bootstrap Wi-Fi / setup SSID | `controller_node/LocalConfig.h` and `led_node/LocalConfig.h` (private; generated by `tools/configure_local.py`) | empty / `PC-Tuner-Setup`, `PC-Tuner-LED` |
 | Matrix, IR and mic pins | `led_node/led_node.ino`: `LED_PIN`, `IR_PIN`, `MIC_SCK_PIN`, `MIC_WS_PIN`, `MIC_SD_PIN` | 4 / 34 / 33 / 32 / 35 |
 | Matrix layout | `MATRIX_SERPENTINE` | `true` |
 | Matrix current limit | `MATRIX_CURRENT_LIMIT_MA` | 2500 mA |
 | Mic sample rate | `MIC_SAMPLE_RATE` | 22050 Hz |
-| Link timing | `shared/NodeProtocol.h` (then run `tools/sync_shared.py`) | beacon 250 ms, lost after 3 s |
+| Link timing | `shared/NodeProtocol.h` (then run `tools/sync_shared.py`) | UDP port 4210, discovery 2 s, offline after 5 s, retries every 300 ms |
 | Default lighting input and stereo | `shared/ControlProtocol.h` `ControlState` | `auto`, stereo |
 
 ## Troubleshooting
@@ -330,7 +334,7 @@ All 41 buttons work as before: power, brightness, colors, effects, and 1H–4H f
 | Only one speaker plays, or both play the same thing | Measure `SD` voltages (left above 1.4 V, right 0.77–1.4 V). Make sure the output isn't set to Mono (`status` shows `output=stereo`). |
 | One speaker is louder | `GAIN` pins are set differently. Make them identical and power-cycle. |
 | Buzz or whine that follows the LED animation | Matrix current is sharing the amplifier ground. Rewire as a star, add the amplifier capacitors, and keep the I2S wires away from LED power. |
-| `LED node=offline` | Both boards powered? The LED board scans channels after 3 s, and a full sweep takes about 4 s. If Board 1 has no router and no hotspot running, there is no channel to find. Check both Serial Monitors for `[link]` lines. |
+| `LED node=offline` | Is the LED board on the **same** router? Check its Serial Monitor for `wifi=connected` (or join `PC-Tuner-LED-XXXX` to enter router details). Some routers block device-to-device traffic ("AP/client isolation" or a guest network); turn that off for these boards. The link recovers by itself within a few seconds once both boards are on the network. |
 | `mic=silent` or `mic=not-started` | Check the INMP441 wiring (3V3, SCK 33, WS 32, SD 35, L/R to GND). `silent` means the samples are all zero. |
 | Mic effects stay dark | Raise `sensitivity` (try `high`). The noise floor adapts in about 3 s, so speak or clap louder than the background. Send `calibrate audio` after moving the board. |
 | Lights flicker or the first LED shows wrong colors | Use the 74AHCT125 buffer, the series resistor, the 1000 µF capacitor, and a common ground. |
@@ -352,7 +356,7 @@ python tools/local_server.py         # loopback simulator at http://localhost:87
 
 The tests cover:
 - command parsing for every color, effect, source and level, and all 41 IR bindings;
-- every ESP-NOW packet codec, with corruption and version rejection;
+- every board-link packet codec, with corruption and version rejection, plus the link timing rules;
 - source selection, the band analyzer, DC removal, the meter, beat detection and microphone noise-floor learning;
 - the effect renderer;
 - every web-page button against the simulator.
@@ -360,8 +364,8 @@ The tests cover:
 ## Project layout
 
 ```text
-controller_node/       Board 1 sketch (main ESP32): audio, Wi-Fi, web, BLE, ESP-NOW master
-  controller_node.ino    setup/loop, A2DP stereo, audio levels, ESP-NOW link, NVS settings
+controller_node/       Board 1 sketch (main ESP32): audio, Wi-Fi, web, BLE, board link
+  controller_node.ino    setup/loop, A2DP stereo, audio levels, UDP link, NVS settings
   WebControl.*           HTTP server, Wi-Fi provisioning task, mDNS, status text
   TunerWiFi.*            bounded ESP-IDF Wi-Fi driver (STA + open setup AP)
   BleControl.*           BLE Nordic UART service
@@ -369,14 +373,17 @@ controller_node/       Board 1 sketch (main ESP32): audio, Wi-Fi, web, BLE, ESP-
   BluetoothResources.*   BTDM controller start-up with bounded connections
   NetworkValidation.h    router credential checks
   WebPage.h              generated from web/index.html
-led_node/              Board 2 sketch (LED ESP32): matrix, INMP441 mic, IR, ESP-NOW node
+led_node/              Board 2 sketch (LED ESP32): matrix, INMP441 mic, IR, Wi-Fi, board link
   led_node.ino           setup/loop, mic task, input selection, effects, link, NVS
   AudioEffects.*         sparkle / pulse / wave / spectrum renderer (portable)
   IrControl.*            41 IR button bindings
 shared/                Edit here, then run tools/sync_shared.py
   ControlProtocol.*      text commands, state, colors, effects, sources, help
-  NodeProtocol.*         ESP-NOW packet formats (protocol v2)
-  EspNowLink.*           ESP-NOW transport: peers, receive queue, channel control
+  NodeProtocol.*         board-link packet formats and timing (protocol v2)
+  NodeUdp.*              non-blocking UDP socket (lwIP) for the board link
+  TunerWiFi.*            bounded ESP-IDF Wi-Fi driver (router + open setup hotspot)
+  NetworkValidation.h    router credential checks
+  LocalConfig.example.h  template for the private bootstrap Wi-Fi file
   AudioAnalysis.*        band analyzer, DC blocker, meter, noise floor, source selection
   RuntimeResources.*     memory profile and diagnostics
 web/index.html         web page source
@@ -390,7 +397,7 @@ docs/                  testing checklist, BLE commands, Wi-Fi and Internet guide
 Done in this version:
 - [x] Wi-Fi web control, provisioning and mDNS on the main board
 - [x] Dual-ESP32 split, with the speakers and Bluetooth on the main board and the matrix on the LED board
-- [x] ESP-NOW board link with automatic channel following, so the LED board needs no router
+- [x] Board link over the home router (UDP), with automatic discovery, acknowledged commands, offline replies and automatic reconnection (ESP-NOW was tried first and dropped; see "How it works")
 - [x] INMP441 microphone lighting input with Auto / Bluetooth / Microphone selection
 - [x] True stereo through two MAX98357A amplifiers
 - [x] Settings saved in NVS on both boards
@@ -398,8 +405,8 @@ Done in this version:
 
 Planned next:
 1. **Hardware acceptance** of this build ([docs/TESTING.md](docs/TESTING.md)), then promote it to `main`.
-2. **PC power companion node**: a third ESP32 with an optocoupler across the motherboard power header, controlled over the same ESP-NOW protocol (`NodeType::PcPower` is reserved).
-3. **ESP-NOW encryption** (paired LMK keys) so neighbors can't send lighting commands.
+2. **PC power companion node**: a third ESP32 with an optocoupler across the motherboard power header, controlled over the same UDP protocol (`NodeType::PcPower` is reserved).
+3. **Board-link authentication** (a shared key and message signatures), so other devices on the home network can't send lighting commands.
 4. **True FFT spectrum** (8 bands) on the LED board, which has spare CPU.
 5. **OTA updates** (needs a partition with OTA slots; Board 1 is at 1.77 MB, so it fits in 1.9 MB OTA slots).
 6. Matrix rotation and origin settings, color/gamma correction, and a per-input sensitivity.

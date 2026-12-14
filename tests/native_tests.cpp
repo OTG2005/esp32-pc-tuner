@@ -304,6 +304,22 @@ static void testNodeProtocol() {
   CHECK(!decodeHeader(buf, MAX_PACKET_BYTES + 1, hdr));
   CHECK(std::string(activeAudioName(ActiveAudio::Bluetooth)) == "bluetooth");
   CHECK(std::string(micStatusName(MicStatus::Silent)) == "silent");
+  CHECK(std::string(micStatusName(MicStatus::Absent)) == "not-connected");
+
+  // "No microphone connected" survives the announce round trip; 4 is invalid.
+  annIn.micStatus = MicStatus::Absent;
+  len = encodeNodeAnnounce(buf, sizeof(buf), NodeType::LedMatrix, 0, 8, annIn);
+  CHECK(decodeNodeAnnounce(buf, len, annOut) && annOut.micStatus == MicStatus::Absent);
+  buf[HEADER_BYTES + 17] = 4;
+  CHECK(!decodeNodeAnnounce(buf, len, annOut));
+
+  // UDP link timing: several announces fit in the offline window, the
+  // controller is only forgotten after several missed beacons, and a command
+  // is retried for longer than one router power-save interval (~300 ms).
+  static_assert(ANNOUNCE_INTERVAL_MS * 4 <= NODE_OFFLINE_TIMEOUT_MS, "announces per window");
+  static_assert(BEACON_INTERVAL_MS * 3 <= CONTROLLER_LOST_TIMEOUT_MS, "beacons per window");
+  static_assert(COMMAND_RETRY_INTERVAL_MS * COMMAND_MAX_RETRIES >= 2000, "command retry span");
+  static_assert(FEATURES_INTERVAL_MS * 4 <= FEATURES_TIMEOUT_MS, "features per timeout");
 }
 
 static void testAudioAnalysis() {
@@ -426,7 +442,7 @@ int main() {
   testNodeProtocol();
   testAudioAnalysis();
   testAudioEffectRenderer();
-  std::printf("PASS: %d native checks (controls, sources, IR bindings, ESP-NOW protocol v2, "
+  std::printf("PASS: %d native checks (controls, sources, IR bindings, UDP protocol v2, "
               "audio analysis/meter, LED-node effect renderer)\n", checks);
   return 0;
 }

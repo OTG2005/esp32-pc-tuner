@@ -235,8 +235,8 @@ class ToolTests(unittest.TestCase):
         self.assertNotIn("set_mono_downmix(true)", controller)
         for sketch in ("controller_node", "led_node"):
             names = {path.name for path in (ROOT / sketch).iterdir()}
-            self.assertNotIn("NodeUdp.cpp", names)
-            self.assertIn("EspNowLink.cpp", names)
+            self.assertIn("NodeUdp.cpp", names)
+            self.assertNotIn("EspNowLink.cpp", names)
         self.assertEqual(sync(check_only=True), 0)
 
     def test_private_files_still_ignored_and_unchanged(self):

@@ -52,6 +52,8 @@ struct ControlResult {
   bool ok = false;
   uint16_t actions = ACTION_NONE;
   const char *message = "unknown command";
+  // Applied and saved, but a dependent board (the LED node) is unreachable.
+  bool deferred = false;
 };
 
 struct NamedColor { const char *name; const char *label; uint32_t rgb; };

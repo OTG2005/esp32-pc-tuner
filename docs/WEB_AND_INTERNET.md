@@ -2,10 +2,13 @@
 
 The current firmware has **no device web login**. It uses a plain, compact
 control page, an **open provisioning hotspot**, and no automatic status polling.
-Only **Board 1, the main ESP32 (`controller_node`)**, joins Wi-Fi and hosts the
-page. Board 2, the LED ESP32, talks to Board 1 over ESP-NOW and never needs
-router details. This dual-ESP32 build is under test on `dual-esp32-wifi`; it
-is not an approved `main` release.
+**Board 1, the main ESP32 (`controller_node`)**, hosts the control page.
+**Board 2, the LED ESP32 (`led_node`)**, joins the **same router** and talks
+to Board 1 over UDP (port 4210). Each board has its own open setup hotspot for
+entering the router details: `PC-Tuner-Setup-XXXX` and `PC-Tuner-LED-XXXX`,
+both at `http://192.168.4.1`. Routers with "AP/client isolation" (often guest
+networks) block the board link; use the main network. This dual-ESP32 build
+is under test on `dual-esp32-wifi`; it is not an approved `main` release.
 
 ## Previously verified device (single-board build)
 
@@ -55,15 +58,18 @@ sensitivity/calibration, volume, mute, Stereo (L/R) / Mono (both), playback,
 Wi-Fi status/reconnect, help, and control reset.
 
 - Status is fetched only when requested; there is no continuous polling.
-  It shows the LED board link (MAC, ESP-NOW channel), the active lighting
-  input and the microphone state.
+  It shows the LED board link (online/offline and IP), the active lighting
+  input and the microphone state. While the LED board is unreachable, lighting
+  buttons answer "LED board not connected: setting saved and will be applied
+  when it reconnects" (HTTP 503); everything else keeps working.
 - Turning lights off does not mute music.
 - `source auto` (default) follows Bluetooth music while it plays and switches to
   the LED board's INMP441 microphone when it stops. `source bluetooth` and
   `source microphone` force one input.
 - Two MAX98357A amplifiers give true stereo; `downmix mono` plays L+R on both.
-- If the router goes away, Board 1 reopens the setup hotspot (channel 6), and the
-  LED board follows it automatically.
+- If the router goes away, both boards keep their local functions, reopen
+  their setup hotspots after about 30 s, keep retrying the router, and relink
+  automatically when it returns.
 - Playback buttons require an A2DP/AVRCP source; the source app may ignore
   unsupported operations.
 - Reset restores controls, not Wi-Fi credentials.

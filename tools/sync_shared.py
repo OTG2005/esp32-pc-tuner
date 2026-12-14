@@ -20,12 +20,16 @@ COMMON = [
     "AudioAnalysis.cpp",
     "ControlProtocol.h",
     "ControlProtocol.cpp",
-    "EspNowLink.h",
-    "EspNowLink.cpp",
+    "LocalConfig.example.h",
+    "NetworkValidation.h",
     "NodeProtocol.h",
     "NodeProtocol.cpp",
+    "NodeUdp.h",
+    "NodeUdp.cpp",
     "RuntimeResources.h",
     "RuntimeResources.cpp",
+    "TunerWiFi.h",
+    "TunerWiFi.cpp",
 ]
 
 TARGETS = {

@@ -33,7 +33,7 @@
 <button onclick="fetch('/api/status').then(r=>r.text()).then(show)">Status</button><button data-c="wifi reconnect">Reconnect Wi-Fi</button><button data-c="wifi status">Wi-Fi status</button><button data-c="help">Help</button><button onclick="if(confirm('Reset controls? Wi-Fi is retained.'))run('settings reset')">Reset controls</button>
 <form onsubmit="run(this.command.value);return false"><input name="command" aria-label="Command" placeholder="effect spectrum" maxlength="95" required><button>Send</button></form>
 <pre id="result">Ready. No automatic polling.</pre>
-<p>Speakers and Bluetooth are on the main ESP32; the LED board links over ESP-NOW. Bluetooth UART: OTL PC Tuner BLE. Internet access needs an email/VPN gate; do not forward port 80.</p>
+<p>Speakers and Bluetooth are on the main ESP32; the LED board links to it through the same Wi-Fi router. Bluetooth UART: OTL PC Tuner BLE. Internet access needs an email/VPN gate; do not forward port 80.</p>
 <script>
 function show(t){document.getElementById('result').textContent=t}
 function run(c){fetch('/api/command',{method:'POST',body:c}).then(r=>r.text()).then(show).catch(()=>show('Connection lost; retry.'))}

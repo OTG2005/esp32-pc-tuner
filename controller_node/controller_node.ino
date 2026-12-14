@@ -10,9 +10,10 @@
     - BLE Nordic UART Service ("OTL PC Tuner BLE") for phone/PC commands.
     - Wi-Fi: router connection, open setup hotspot, mDNS and the no-login web
       control page (http://pc-tuner.local).
-    - ESP-NOW link to Board 2 (LED node): beacons with the current Wi-Fi channel,
-      reliable lighting commands, and ~40 Hz Bluetooth audio features so the LED
-      node can drive its music effects. The LED node needs no router at all.
+    - UDP link to Board 2 (LED node) over the same router: discovery beacons,
+      acknowledged lighting commands, and ~33 Hz Bluetooth audio features so
+      the LED node can drive its music effects. If the LED node is unreachable,
+      everything else keeps working and lighting changes are applied later.
     - Persists lighting/speaker settings in NVS.
 
   No LED matrix, IR receiver or microphone is attached to this board.
@@ -29,13 +30,14 @@
 #include "BluetoothResources.h"
 #include "ControlBridge.h"
 #include "ControlProtocol.h"
-#include "EspNowLink.h"
+#include "NodeUdp.h"
 #include "NodeProtocol.h"
 #include "RuntimeResources.h"
 #include "TunerWiFi.h"
 #include "WebControl.h"
 
 #include <Preferences.h>
+#include <esp_wifi.h>
 #include <atomic>
 #include <stdarg.h>
 #include <string.h>
@@ -51,7 +53,7 @@ constexpr int SPEAKER_DATA_PIN = 22;
 
 constexpr char BLUETOOTH_NAME[] = "OTL PC Tuner";
 constexpr char BLE_CONTROL_NAME[] = "OTL PC Tuner BLE";
-constexpr char FIRMWARE_MARKER[] = "dual-esp32-espnow-2";
+constexpr char FIRMWARE_MARKER[] = "dual-esp32-udp-3";
 
 // ------------------------------ Peripherals --------------------------------
 
@@ -96,12 +98,16 @@ SET_LOOP_TASK_STACK_SIZE(runtime_resources::LOOP_STACK_BYTES);
 portMUX_TYPE audioMux = portMUX_INITIALIZER_UNLOCKED;
 RawAudioLevels bluetoothLevels = {};
 
-// ----------------------------- ESP-NOW link --------------------------------
+// ------------------------------ Board link ---------------------------------
 
+// UDP over the home router (NodeProtocol.h explains why not ESP-NOW). The LED
+// node announces itself every second; the controller answers at the address
+// it heard. The router buffers frames for this board's power-saving radio.
 struct LedNodeLink {
   bool online = false;
-  uint8_t mac[6] = {};
-  char macText[18] = {};
+  bool haveTelemetry = false;
+  uint32_t ip = 0; // network byte order; kept after an outage for retries
+  char ipText[16] = {};
   uint32_t lastSeenMs = 0;
   node_protocol::NodeAnnouncePayload telemetry = {};
 };
@@ -123,6 +129,8 @@ uint32_t lastFeatureSequence = 0;
 bool featuresIdleSent = true;
 uint16_t lastSyncSequence = 0;  // de-duplicates retried IR syncs
 bool haveSyncSequence = false;
+uint32_t linkPacketsReceived = 0;
+uint32_t linkSendFailures = 0;
 
 // ----------------------------- Settings (NVS) ------------------------------
 
@@ -210,35 +218,47 @@ RawAudioLevels latestBluetoothLevels() {
   return copy;
 }
 
-// --------------------------- ESP-NOW node link -----------------------------
+// ------------------------------ Board link ---------------------------------
 
 void updateStatusSnapshot();
+
+uint8_t currentWifiChannel() {
+  uint8_t primary = 0;
+  wifi_second_chan_t secondary = WIFI_SECOND_CHAN_NONE;
+  return esp_wifi_get_channel(&primary, &secondary) == ESP_OK ? primary : 0;
+}
 
 void queueLedStatePush(uint8_t commandFlags = node_protocol::COMMAND_FLAG_NONE) {
   // Merge flags into a command that is still waiting for its acknowledgement.
   const uint8_t previousFlags = pendingLedCmd.active ? pendingLedCmd.payload.commandFlags : 0;
   pendingLedCmd.payload.state = node_protocol::lightStateFrom(controls);
   pendingLedCmd.payload.commandFlags = static_cast<uint8_t>(previousFlags | commandFlags);
-  pendingLedCmd.sequence = ++linkTxSequence;
+  if (++linkTxSequence == 0) linkTxSequence = 1;
+  pendingLedCmd.sequence = linkTxSequence;
   pendingLedCmd.retriesLeft = node_protocol::COMMAND_MAX_RETRIES;
   pendingLedCmd.lastSentMs = 0;
   pendingLedCmd.active = true;
   featuresIdleSent = false;
 }
 
-void sendToLedNode(const uint8_t *packet, size_t length) {
-  if (length && ledNode.online) espnow_link::send(ledNode.mac, packet, length);
+bool sendPacket(uint32_t ip, const uint8_t *packet, size_t length) {
+  if (!length || !ip || !node_udp::isOpen()) return false;
+  if (node_udp::sendUnicast(ip, node_protocol::UDP_PORT, packet, length)) return true;
+  ++linkSendFailures;
+  return false;
 }
 
-void sendAckToLedNode(const uint8_t mac[6], uint16_t ackedSequence,
-                      node_protocol::PacketType ackedType) {
+bool sendToLedNode(const uint8_t *packet, size_t length) {
+  return sendPacket(ledNode.ip, packet, length);
+}
+
+void sendAckToLedNode(uint32_t ip, uint16_t ackedSequence, node_protocol::PacketType ackedType) {
   node_protocol::AckPayload ack;
   ack.ackedSequence = ackedSequence;
   ack.ackedType = ackedType;
   uint8_t packet[node_protocol::MAX_PACKET_BYTES];
-  const size_t length = node_protocol::encodeAck(
-      packet, sizeof(packet), node_protocol::NodeType::Controller, ++linkTxSequence, ack);
-  if (length) espnow_link::send(mac, packet, length);
+  sendPacket(ip, packet, node_protocol::encodeAck(
+      packet, sizeof(packet), node_protocol::NodeType::Controller, ++linkTxSequence, ack));
 }
 
 void adoptLedState(const node_protocol::LightState &state, uint8_t syncFlags) {
@@ -247,49 +267,59 @@ void adoptLedState(const node_protocol::LightState &state, uint8_t syncFlags) {
   markControlsChanged();
 }
 
-void handleLinkPacket(const espnow_link::Packet &packet, uint32_t now) {
+void markLedNodeOnline(uint32_t ip, uint32_t now) {
+  ledNode.lastSeenMs = now;
+  const bool moved = ledNode.ip != ip;
+  if (moved) {
+    ledNode.ip = ip;
+    node_udp::formatIpv4(ip, ledNode.ipText);
+  }
+  if (ledNode.online && !moved) return;
+  ledNode.online = true;
+  haveSyncSequence = false;
+  queueLedStatePush(); // the Controller's settings are authoritative
+  Serial.printf("[link] LED node online at %s\n", ledNode.ipText);
+}
+
+void handleLinkPacket(const uint8_t *data, size_t length, uint32_t senderIp, uint32_t now) {
   node_protocol::PacketHeader header;
-  if (!node_protocol::decodeHeader(packet.data, packet.length, header)) return;
+  if (!node_protocol::decodeHeader(data, length, header)) return;
   if (header.nodeType != node_protocol::NodeType::LedMatrix) return;
+  ++linkPacketsReceived;
 
   if (header.type == node_protocol::PacketType::NodeAnnounce) {
     node_protocol::NodeAnnouncePayload announce;
-    if (!node_protocol::decodeNodeAnnounce(packet.data, packet.length, announce)) return;
-    // A falling uptime means the LED board rebooted (e.g. a brownout) within the
-    // offline timeout: treat it as new so it receives the current settings.
-    const bool rebooted = ledNode.online && announce.uptimeSec < ledNode.telemetry.uptimeSec;
-    const bool newlyOnline =
-        !ledNode.online || rebooted || memcmp(ledNode.mac, packet.mac, 6) != 0;
-    if (newlyOnline) haveSyncSequence = false; // its sequence counter restarted
-    memcpy(ledNode.mac, packet.mac, 6);
-    espnow_link::formatMac(ledNode.mac, ledNode.macText);
-    ledNode.online = true;
-    ledNode.lastSeenMs = now;
+    if (!node_protocol::decodeNodeAnnounce(data, length, announce)) return;
+    // A falling uptime means the LED board rebooted (e.g. a brownout) without
+    // the link timing out: resend the settings and reset sync de-duplication.
+    const bool rebooted = ledNode.online && ledNode.haveTelemetry &&
+        announce.uptimeSec < ledNode.telemetry.uptimeSec;
     ledNode.telemetry = announce;
-
+    ledNode.haveTelemetry = true;
+    markLedNodeOnline(senderIp, now);
+    if (rebooted) {
+      haveSyncSequence = false;
+      queueLedStatePush();
+      Serial.println(F("[link] LED node restarted; resending settings"));
+    }
     if (header.flags & node_protocol::ANNOUNCE_FLAG_LOCAL_CHANGES) {
       // IR changes made while the link was down win over the stored state.
       adoptLedState(announce.state, node_protocol::SYNC_FLAG_ALL);
       Serial.println(F("[link] adopted lighting changes made on the LED node"));
       queueLedStatePush();
-    } else if (newlyOnline) {
-      queueLedStatePush(); // the Controller's settings are authoritative
     }
-    if (newlyOnline)
-      Serial.printf("[link] LED node online: %s on channel %u\n", ledNode.macText,
-                    static_cast<unsigned>(espnow_link::channel()));
   } else if (header.type == node_protocol::PacketType::Ack) {
     node_protocol::AckPayload ack;
-    if (node_protocol::decodeAck(packet.data, packet.length, ack) &&
+    if (node_protocol::decodeAck(data, length, ack) &&
         pendingLedCmd.active && ack.ackedSequence == pendingLedCmd.sequence) {
       pendingLedCmd.active = false;
     }
-    ledNode.lastSeenMs = now;
+    markLedNodeOnline(senderIp, now);
   } else if (header.type == node_protocol::PacketType::LedStateSync) {
     node_protocol::LedStateSyncPayload sync;
-    if (!node_protocol::decodeLedStateSync(packet.data, packet.length, sync)) return;
-    ledNode.lastSeenMs = now;
-    sendAckToLedNode(packet.mac, header.sequence, header.type);
+    if (!node_protocol::decodeLedStateSync(data, length, sync)) return;
+    markLedNodeOnline(senderIp, now);
+    sendAckToLedNode(senderIp, header.sequence, header.type);
     if (haveSyncSequence && header.sequence == lastSyncSequence) return; // retry
     lastSyncSequence = header.sequence;
     haveSyncSequence = true;
@@ -332,57 +362,68 @@ void sendAudioFeatures(uint32_t now) {
 }
 
 void serviceNodeLink() {
-  if (!espnow_link::started()) {
-    if (!tuner_wifi::driverStarted()) return;
-    if (!espnow_link::begin(8)) {
-      static uint32_t lastError = 0;
-      if (static_cast<uint32_t>(millis() - lastError) > 5000) {
-        lastError = millis();
-        Serial.println(F("[link] ESP-NOW could not start; retrying"));
-      }
-      return;
+  const uint32_t now = millis();
+  if (!tuner_wifi::connected()) {
+    // The link needs the router. Everything else keeps working; lighting
+    // changes stay pending and are sent when both boards are back online.
+    if (node_udp::isOpen()) {
+      node_udp::close();
+      Serial.println(F("[link] paused: router not connected"));
     }
-    Serial.printf("[link] ESP-NOW ready on channel %u\n",
-                  static_cast<unsigned>(espnow_link::channel()));
+    if (ledNode.online) {
+      ledNode.online = false;
+      Serial.println(F("[link] LED node offline (router not connected); still trying"));
+    }
+    return;
+  }
+  if (!node_udp::isOpen()) {
+    if (!node_udp::open(node_protocol::UDP_PORT)) return;
+    Serial.printf("[link] UDP port %u open; looking for the LED board\n",
+                  static_cast<unsigned>(node_protocol::UDP_PORT));
     lastBeaconMs = 0;
   }
 
-  const uint32_t now = millis();
-  espnow_link::Packet packet;
-  for (int i = 0; i < 8 && espnow_link::receive(packet); ++i) handleLinkPacket(packet, now);
+  uint8_t buffer[node_protocol::MAX_PACKET_BYTES];
+  uint32_t senderIp = 0;
+  uint16_t senderPort = 0;
+  for (int i = 0; i < 12; ++i) {
+    const size_t length = node_udp::receive(buffer, sizeof(buffer), senderIp, senderPort);
+    if (!length) break;
+    handleLinkPacket(buffer, length, senderIp, now);
+  }
 
   if (ledNode.online &&
       static_cast<uint32_t>(now - ledNode.lastSeenMs) > node_protocol::NODE_OFFLINE_TIMEOUT_MS) {
     ledNode.online = false;
-    pendingLedCmd.active = false;
-    Serial.println(F("[link] LED node offline (timeout)"));
+    Serial.println(F("[link] LED node offline: no reply for 5 s; still trying"));
   }
 
   if (lastBeaconMs == 0 ||
       static_cast<uint32_t>(now - lastBeaconMs) >= node_protocol::BEACON_INTERVAL_MS) {
     lastBeaconMs = now;
     node_protocol::BeaconPayload beacon;
-    beacon.channel = espnow_link::channel();
+    beacon.channel = currentWifiChannel();
     beacon.uptimeSec = now / 1000U;
-    uint8_t buffer[node_protocol::MAX_PACKET_BYTES];
     const size_t length = beacon.channel
-        ? node_protocol::encodeBeacon(buffer, sizeof(buffer), ++linkTxSequence, beacon)
-        : 0;
-    if (length) espnow_link::broadcast(buffer, length);
+        ? node_protocol::encodeBeacon(buffer, sizeof(buffer), ++linkTxSequence, beacon) : 0;
+    if (length && !node_udp::sendBroadcast(node_protocol::UDP_PORT, buffer, length))
+      ++linkSendFailures;
   }
 
-  if (pendingLedCmd.active && ledNode.online &&
+  // Lighting state stays pending until the LED node acknowledges it. While the
+  // node is offline it is retried slowly at its last address; it is also
+  // resent as soon as the node announces itself again.
+  const uint32_t retryInterval = ledNode.online ? node_protocol::COMMAND_RETRY_INTERVAL_MS : 1000U;
+  if (pendingLedCmd.active && ledNode.ip &&
       (pendingLedCmd.lastSentMs == 0 ||
-       static_cast<uint32_t>(now - pendingLedCmd.lastSentMs) >=
-           node_protocol::COMMAND_RETRY_INTERVAL_MS)) {
-    if (pendingLedCmd.retriesLeft == 0) {
-      pendingLedCmd.active = false;
+       static_cast<uint32_t>(now - pendingLedCmd.lastSentMs) >= retryInterval)) {
+    if (ledNode.online && pendingLedCmd.retriesLeft == 0) {
+      pendingLedCmd.active = false; // re-queued when the node comes back online
     } else {
-      uint8_t buffer[node_protocol::MAX_PACKET_BYTES];
       sendToLedNode(buffer, node_protocol::encodeLedCommand(
           buffer, sizeof(buffer), pendingLedCmd.sequence, pendingLedCmd.payload));
       pendingLedCmd.lastSentMs = now;
-      --pendingLedCmd.retriesLeft;
+      if (ledNode.online && pendingLedCmd.retriesLeft) --pendingLedCmd.retriesLeft;
     }
   }
 
@@ -400,10 +441,10 @@ void updateStatusSnapshot() {
       bluetoothTransportAvailable.load() && transportTaskReady;
   status.speakerReady = speakerReady;
   status.bluetoothPcmActive = latestBluetoothLevels().sequence != 0U;
-  status.linkReady = espnow_link::started();
-  status.linkChannel = status.linkReady ? espnow_link::channel() : 0;
+  status.linkReady = node_udp::isOpen();
+  status.linkChannel = currentWifiChannel();
   status.ledNodeConnected = ledNode.online;
-  strlcpy(status.ledNodeMac, ledNode.macText, sizeof(status.ledNodeMac));
+  strlcpy(status.ledNodeIp, ledNode.ipText, sizeof(status.ledNodeIp));
   if (ledNode.online) {
     status.ledActiveAudio = static_cast<uint8_t>(ledNode.telemetry.activeAudio);
     status.micStatus = static_cast<uint8_t>(ledNode.telemetry.micStatus);
@@ -446,6 +487,13 @@ ControlResult executeControl(const ControlCommand &command, bool remoteVolume = 
     queueLedStatePush((result.actions & ACTION_CALIBRATE)
                           ? node_protocol::COMMAND_FLAG_CALIBRATE
                           : node_protocol::COMMAND_FLAG_NONE);
+    if (!ledNode.online) {
+      // Everything else keeps working; the change is saved and resent as soon
+      // as the LED board answers the heartbeats again.
+      result.deferred = true;
+      result.message = "LED board not connected: setting saved and will be applied "
+                       "when it reconnects (still trying)";
+    }
   }
   if ((result.actions & ACTION_VOLUME) && !remoteVolume)
     a2dpSink.set_volume(controls.muted ? 0 : controls.volume);
@@ -488,8 +536,8 @@ void sendBleWifiStatus() {
       !wifi.serviceReady ? "unavailable" : wifi.connected ? "connected" : "disconnected",
       *wifi.ssid ? wifi.ssid : "not-configured", *wifi.ip ? wifi.ip : "none",
       wifi.rssi, wifi.setupAp ? "on" : "off", ledNode.online ? "online" : "offline",
-      *ledNode.macText ? ledNode.macText : "none",
-      static_cast<unsigned>(espnow_link::started() ? espnow_link::channel() : 0));
+      *ledNode.ipText ? ledNode.ipText : "none",
+      static_cast<unsigned>(currentWifiChannel()));
 }
 
 void sendBleError(const char *message) {
@@ -512,6 +560,7 @@ void processControlQueue() {
     CommandReply reply = {};
     reply.id = queued.id;
     reply.ok = result.ok;
+    reply.deferred = result.deferred;
     reply.kind = queued.command.kind;
     if (queued.origin == CommandOrigin::Web) {
       strlcpy(reply.message, result.message, sizeof(reply.message));
@@ -542,7 +591,8 @@ void processControlQueue() {
         bleHelpLine = 0;
       } else {
         sendBleText("%s %s: %s\n",
-          result.ok ? "ok" : "error", commandName(queued.command.kind), result.message);
+          !result.ok || result.deferred ? "error" : "ok",
+          commandName(queued.command.kind), result.message);
       }
     }
   }
@@ -687,10 +737,10 @@ void setup() {
     Serial.println(F("ERROR: Bluetooth playback task could not start"));
   }
   updateStatusSnapshot();
-  setupWebControl(); // starts Wi-Fi; ESP-NOW follows once the radio runs
+  setupWebControl(); // starts Wi-Fi; the UDP link opens once the router connects
 
   firmwareReady = true;
-  Serial.printf("Controller ready: stereo %s, A2DP + BLE + Web + ESP-NOW link.\n",
+  Serial.printf("Controller ready: stereo %s, A2DP + BLE + Web + UDP board link.\n",
                 controls.mono ? "downmixed to mono" : "L/R");
 }
 
@@ -713,12 +763,14 @@ void loop() {
       runtime_resources::MEMORY_LOG_INTERVAL_MS) {
     lastMemoryLog = millis();
     logRuntimeMemory("running");
-    if (espnow_link::started())
-      Serial.printf("[link] channel=%u led=%s dropped=%lu send-failures=%lu\n",
-                    static_cast<unsigned>(espnow_link::channel()),
-                    ledNode.online ? "online" : "offline",
-                    static_cast<unsigned long>(espnow_link::droppedPackets()),
-                    static_cast<unsigned long>(espnow_link::sendFailures()));
+    Serial.printf("[link] udp=%s led=%s ip=%s rssi=%d rx=%lu send-failures=%lu "
+                  "pending=%s\n",
+                  node_udp::isOpen() ? "open" : "closed",
+                  ledNode.online ? "online" : "offline",
+                  *ledNode.ipText ? ledNode.ipText : "none", tuner_wifi::signalStrength(),
+                  static_cast<unsigned long>(linkPacketsReceived),
+                  static_cast<unsigned long>(linkSendFailures),
+                  pendingLedCmd.active ? "yes" : "no");
   }
 
   delay(1);

@@ -119,10 +119,14 @@ bool initialize(const char *hostname, bool bluetoothCoex) {
   wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
   config.static_rx_buf_num = runtime_resources::WIFI_STATIC_RX_BUFFERS;
   config.dynamic_rx_buf_num = runtime_resources::WIFI_DYNAMIC_RX_BUFFERS;
-  config.tx_buf_type = 1; // Dynamic TX; do not reserve a large static TX pool.
+  // TX path sizing (Arduino-ESP32 2.0.10, no PSRAM): dynamic TX buffers plus a
+  // small preallocated TX cache. The library default cache (16) costs ~37 KB,
+  // which the A2DP + BLE + Wi-Fi controller does not have, and 0 disables TX
+  // entirely (both verified on hardware).
+  config.tx_buf_type = 1;
   config.static_tx_buf_num = 0;
   config.dynamic_tx_buf_num = runtime_resources::WIFI_DYNAMIC_TX_BUFFERS;
-  config.cache_tx_buf_num = 4;
+  config.cache_tx_buf_num = runtime_resources::WIFI_TX_CACHE_BUFFERS;
   config.mgmt_sbuf_num = runtime_resources::WIFI_MANAGEMENT_BUFFERS;
   config.ampdu_rx_enable = 0;
   config.ampdu_tx_enable = 0;

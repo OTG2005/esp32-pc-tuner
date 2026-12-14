@@ -15,9 +15,10 @@ constexpr uint32_t NETWORK_STACK_BYTES = 4096;
 constexpr uint32_t HTTP_STACK_BYTES = 4096;
 constexpr uint8_t HTTP_CLIENT_SOCKETS = 2;
 constexpr uint8_t WIFI_STATIC_RX_BUFFERS = 4;
-constexpr uint8_t WIFI_DYNAMIC_RX_BUFFERS = 4;
-constexpr uint8_t WIFI_DYNAMIC_TX_BUFFERS = 4;
-constexpr uint8_t WIFI_MANAGEMENT_BUFFERS = 6;
+constexpr uint8_t WIFI_DYNAMIC_RX_BUFFERS = 6;
+constexpr uint8_t WIFI_DYNAMIC_TX_BUFFERS = 6;
+constexpr uint8_t WIFI_TX_CACHE_BUFFERS = 4; // preallocated, ~2.3 KB each
+constexpr uint8_t WIFI_MANAGEMENT_BUFFERS = 8;
 constexpr uint32_t MEMORY_LOG_INTERVAL_MS = 10000;
 }
 
